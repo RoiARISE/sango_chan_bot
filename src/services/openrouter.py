@@ -442,3 +442,119 @@ async def analyze_user_interaction(
         logger.error("プロファイル分析用のLLMレスポンスパースエラー", exc_info=True)
 
     return {"description": "", "intimacy_change": 0}
+
+
+def _extract_json_dict(content: str) -> dict | None:
+    """LLM のテキスト出力から JSON オブジェクトを抽出する。"""
+    import json
+
+    stripped = content.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+
+    try:
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    except Exception:
+        pass
+
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end != -1 and start < end:
+        try:
+            parsed = json.loads(stripped[start:end + 1])
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            pass
+    return None
+
+
+async def generate_timeline_monologue(snippets: list[str]) -> dict:
+    """匿名化された公開タイムラインの抜粋から、さんごちゃんのゆるい独り言を生成する。"""
+    if not config.LLM_ENABLE or not snippets:
+        return {"should_post": False, "text": "", "reason": "disabled"}
+
+    current_time_str = clock.now().strftime("%Y-%m-%d %H:%M (%A)")
+    bullet_lines = "\n".join(f"- {snippet}" for snippet in snippets)
+
+    prompt = f"""\
+あなたはMisskeyインスタンス「3.5Mbps.net」の看板娘「さんご」です。
+以下のキャラクター設定と口調を守って、最近のホームタイムラインの雰囲気を眺めた「ゆるい独り言」を1件だけ作るかどうか判断してください。
+
+# キャラクター設定（抜粋）
+・一人称は「わたし」
+・穏やかで柔らかい口調で話す。たまに三点リーダー「……」を使い、文末に「。」はつけない
+・感嘆符（！や？）はほとんど使わない
+・若干メスガキだが、基本はゆるく親しみやすい
+
+# 現在時刻
+{current_time_str}
+
+# 最近のタイムラインの雰囲気（匿名抜粋・投稿者不明）
+{bullet_lines}
+
+# 厳守ルール
+・複数の抜粋から自然に拾える日常的・明るい話題（食べ物、天気、ゲーム、作業、眠気など）があるときだけ、独り言を1〜2文（140文字以内目安）で作成してください。
+・特定個人の名指し、ユーザー名や「@」の記載、元投稿の丸コピー・直接引用は絶対にしてはいけません。
+・攻撃的・ネガティブ・政治的・センシティブ・愚痴やトラブル系の話題には触れないでください。
+・無理に話題を作らず、ピンと来る話題がなければ should_post を false にしてください。
+
+# 出力フォーマット
+必ず以下のキーを持つJSONオブジェクトのみを出力してください。マークダウン装飾（```jsonなど）は含めないでください。
+{{
+  "should_post": true または false,
+  "text": "独り言テキスト（should_postがtrueのときのみ。falseなら空文字）",
+  "reason": "判断した簡潔な理由"
+}}
+"""
+
+    messages = [{"role": "user", "content": prompt}]
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                url=f"{config.LLM_ENDPOINT}/chat/completions",
+                headers=_get_auth_headers(),
+                json={
+                    "model": config.LLM_MODEL,
+                    "messages": messages,
+                },
+                timeout=config.LLM_TIMEOUT,
+            )
+        except Exception:
+            logger.error("タイムライン独り言生成用のLLM通信エラー", exc_info=True)
+            return {"should_post": False, "text": "", "reason": "error"}
+
+    if not response.is_success:
+        logger.error(
+            "タイムライン独り言生成用のLLMエラーレスポンス: status=%s, body=%s",
+            response.status_code,
+            response.text,
+        )
+        return {"should_post": False, "text": "", "reason": f"status_{response.status_code}"}
+
+    try:
+        body = response.json()
+        choices = body.get("choices")
+        if choices and isinstance(choices, list):
+            content = choices[0].get("message", {}).get("content")
+            if content:
+                data = _extract_json_dict(content)
+                if data is not None:
+                    should_post = data.get("should_post") is True
+                    text = str(data.get("text") or "").strip()
+                    reason = str(data.get("reason") or "")
+                    if not should_post or not text:
+                        return {"should_post": False, "text": "", "reason": reason or "skip"}
+                    return {"should_post": True, "text": text, "reason": reason}
+    except Exception:
+        logger.error("タイムライン独り言生成用のLLMレスポンスパースエラー", exc_info=True)
+
+    return {"should_post": False, "text": "", "reason": "parse_error"}

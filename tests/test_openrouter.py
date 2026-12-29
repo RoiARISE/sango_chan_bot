@@ -337,3 +337,62 @@ async def test_analyze_returns_defaults_on_transport_error(monkeypatch):
         result = await openrouter.analyze_user_interaction([], "", 0, "みー")
 
     assert result == {"description": "", "intimacy_change": 0}
+
+
+async def test_monologue_returns_disabled_when_llm_off_or_empty(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", False)
+    assert (await openrouter.generate_timeline_monologue(["おいしいラーメン"]))["should_post"] is False
+
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    assert (await openrouter.generate_timeline_monologue([]))["should_post"] is False
+
+
+async def test_monologue_parses_valid_json_and_sends_snippets(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(openrouter.config, "LLM_API_KEY", "test-key")
+    content = '```json\n{"should_post": true, "text": "なんかみんな眠そう……わたしもちょっと眠いかも", "reason": "sleepy"}\n```'
+
+    with install_client(response=FakeResponse(body=choice(content))):
+        result = await openrouter.generate_timeline_monologue(["ねむいー", "お昼寝したい"])
+
+    assert result == {
+        "should_post": True,
+        "text": "なんかみんな眠そう……わたしもちょっと眠いかも",
+        "reason": "sleepy",
+    }
+    request = FakeClient.instances[0].request
+    assert request["headers"] == {"Authorization": "Bearer test-key"}
+    prompt = request["json"]["messages"][0]["content"]
+    assert "- ねむいー" in prompt
+    assert "- お昼寝したい" in prompt
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        '{"should_post": false, "text": "言わない", "reason": "quiet"}',
+        '{"should_post": true, "text": "   ", "reason": "empty"}',
+        '{"should_post": "false", "text": "文字列は真にしない", "reason": "string"}',
+    ],
+)
+async def test_monologue_skips_when_not_explicitly_posting(monkeypatch, payload):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+
+    with install_client(response=FakeResponse(body=choice(payload))):
+        result = await openrouter.generate_timeline_monologue(["話題1", "話題2"])
+
+    assert result["should_post"] is False
+    assert result["text"] == ""
+
+
+async def test_monologue_returns_false_on_errors(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+
+    with install_client(response=FakeResponse(status=502, body={})):
+        assert (await openrouter.generate_timeline_monologue(["話題1"]))["should_post"] is False
+
+    with install_client(response=FakeResponse(body=choice("not json"))):
+        assert (await openrouter.generate_timeline_monologue(["話題1"]))["should_post"] is False
+
+    with install_client(error=RuntimeError("network down")):
+        assert (await openrouter.generate_timeline_monologue(["話題1"]))["should_post"] is False
