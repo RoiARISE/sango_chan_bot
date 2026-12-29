@@ -654,6 +654,14 @@ async def test_autonomous_web_search_loop_runs_followups_without_polluting_memor
     assert chat.await_args_list[1].kwargs["search_steps_remaining"] == 2
     assert chat.await_args_list[2].kwargs["search_used"] is True
 
+    # 検索結果は会話 messages ではなく web_search_context（システムプロンプト側）に累積される
+    assert "2026年2月の古い記事スニペット" in chat.await_args_list[1].kwargs["web_search_context"]
+    assert "2026年12月の最新公式スニペット" in chat.await_args_list[2].kwargs["web_search_context"]
+    for call in chat.await_args_list:
+        passed_msgs = call.args[0]
+        assert len(passed_msgs) == 1
+        assert all("[Web検索を実行" not in m["content"] for m in passed_msgs)
+
     # 記憶にはユーザー発言と最終返信だけが残り、中間検索スニペットは混入しない
     mem_contents = [m["content"] for m in llm.user_memories["user-1"]]
     assert len(mem_contents) == 2
@@ -661,6 +669,37 @@ async def test_autonomous_web_search_loop_runs_followups_without_polluting_memor
     update.assert_awaited_once()
     analyzed = update.await_args.args[2]
     assert all("スニペット" not in m["content"] for m in analyzed)
+
+
+async def test_autonomous_web_search_retries_once_on_empty_content(store):
+    chat = mock.AsyncMock(
+        side_effect=[
+            {"action": "search", "query": "東京 天気 2026年12月29日", "time_range": "day", "topic": "general", "reason": "1"},
+            {"action": "reply", "reaction": "❓", "reply": "うーん、うまく言葉が出てこなかったみたい……", "reason": "empty_content"},
+            {"action": "reply", "reaction": "☀️", "reply": "今日の東京は晴れみたいだよ", "reason": "recovered"},
+        ]
+    )
+    executor = mock.AsyncMock(return_value=("検索結果: 東京は晴れ", True))
+
+    with mock.patch.object(llm.openrouter, "chat_with_history", chat):
+        result = await llm.run_llm(
+            "user-1",
+            "みー",
+            "今日の東京の天気 検索",
+            is_reply=False,
+            store=store,
+            audience=Audience("public"),
+            web_search_executor=executor,
+            max_search_steps=3,
+        )
+
+    assert executor.await_count == 1
+    assert chat.await_count == 3
+    # リトライ時は allow_web_search=False で検索結果を引き継いで最終回答を救済する
+    assert chat.await_args_list[2].kwargs["allow_web_search"] is False
+    assert "検索結果: 東京は晴れ" in chat.await_args_list[2].kwargs["web_search_context"]
+    assert result["reply"] == "今日の東京は晴れみたいだよ"
+    assert result["used_web_search"] is True
 
 
 async def test_autonomous_web_search_enforces_max_steps_and_disables_further_search(store):
