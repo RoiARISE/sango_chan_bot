@@ -423,22 +423,28 @@ class MentionHandler:
             )
             return
 
-        pruned = self._emoji_catalog.prune_sensitive_descriptions()
-        if pruned > 0:
+        sensitive_pruned, missing_pruned = self._emoji_catalog.prune_stale_descriptions(
+            remove_missing=ok
+        )
+        if sensitive_pruned > 0 or missing_pruned > 0:
             try:
                 self._emoji_catalog.save_descriptions()
             except Exception:
-                logger.warning("センシティブ除外後の辞書保存に失敗しました", exc_info=True)
+                logger.warning("不要エントリ除外後の辞書保存に失敗しました", exc_info=True)
 
         palette_count = len(self._emoji_catalog.get_palette_emojis())
-        pruned_part = f" / センシティブ辞書削除: {pruned}件" if pruned > 0 else ""
+        extra_parts: list[str] = []
+        if sensitive_pruned > 0:
+            extra_parts.append(f" / センシティブ辞書削除: {sensitive_pruned}件")
+        if missing_pruned > 0:
+            extra_parts.append(f" / 削除済み絵文字整理: {missing_pruned}件")
         await self._note_poster.reply(
             note,
             text=(
                 f"カスタム絵文字を同期したよ！\n"
                 f"自鯖登録: {self._emoji_catalog.emoji_count}件 / "
                 f"パレット対象: {palette_count}件 / "
-                f"説明登録済み: {self._emoji_catalog.description_count}件{pruned_part}"
+                f"説明登録済み: {self._emoji_catalog.description_count}件{''.join(extra_parts)}"
             ),
         )
 
@@ -484,14 +490,16 @@ class MentionHandler:
             else:
                 start_msg = "了解、カスタム絵文字を見て覚えるから少し待っててね……"
             await self._note_poster.reply(note, text=start_msg)
-            await self._emoji_catalog.refresh()
+            refresh_ok = await self._emoji_catalog.refresh()
             self._emoji_catalog.load_descriptions()
-            pruned_sensitive = self._emoji_catalog.prune_sensitive_descriptions()
-            if pruned_sensitive > 0:
+            pruned_sensitive, pruned_missing = self._emoji_catalog.prune_stale_descriptions(
+                remove_missing=refresh_ok
+            )
+            if pruned_sensitive > 0 or pruned_missing > 0:
                 try:
                     self._emoji_catalog.save_descriptions()
                 except Exception:
-                    logger.warning("センシティブ除外後の辞書保存に失敗しました", exc_info=True)
+                    logger.warning("不要エントリ除外後の辞書保存に失敗しました", exc_info=True)
 
             targets = (
                 self._emoji_catalog.get_all_emojis(include_sensitive=True)
@@ -529,17 +537,23 @@ class MentionHandler:
 
                 candidates_to_prepare.append(emoji)
 
-            sem = asyncio.Semaphore(8)
+            sem = asyncio.Semaphore(4)
+            host_cache: dict[str, float] = {}
 
-            async def _prepare_one(
-                emoji: emoji_catalog_mod.CustomEmoji,
-            ) -> tuple[emoji_catalog_mod.CustomEmoji, image_utils.PreparedEmojiImage | None]:
-                async with sem:
-                    return emoji, await image_utils.prepare_emoji_image(emoji.url)
+            async with image_utils.create_emoji_http_client() as http_client:
+                async def _prepare_one(
+                    emoji: emoji_catalog_mod.CustomEmoji,
+                ) -> tuple[emoji_catalog_mod.CustomEmoji, image_utils.PreparedEmojiImage | None]:
+                    async with sem:
+                        return emoji, await image_utils.prepare_emoji_image(
+                            emoji.url,
+                            client=http_client,
+                            host_cache=host_cache,
+                        )
 
-            prepared_pairs = await asyncio.gather(
-                *(_prepare_one(emoji) for emoji in candidates_to_prepare)
-            )
+                prepared_pairs = await asyncio.gather(
+                    *(_prepare_one(emoji) for emoji in candidates_to_prepare)
+                )
             pending: list[tuple[emoji_catalog_mod.CustomEmoji, image_utils.PreparedEmojiImage]] = []
             for emoji, prepared in prepared_pairs:
                 if prepared is None:

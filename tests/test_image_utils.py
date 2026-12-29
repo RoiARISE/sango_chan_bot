@@ -140,6 +140,28 @@ class ImageUrlValidationTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(fallback.is_animated)
         self.assertEqual(fallback.image_url, "https://cdn.example/s.png")
 
+    async def test_validate_image_url_reuses_host_cache_for_same_host_only_on_success(self):
+        resolver = AsyncMock(
+            return_value=[(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
+        )
+        host_cache: dict[str, float] = {}
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", resolver):
+            r1 = await images.validate_image_url("https://media.example/1.png", host_cache=host_cache)
+            r2 = await images.validate_image_url("https://media.example/2.png", host_cache=host_cache)
+        self.assertEqual(r1, "https://media.example/1.png")
+        self.assertEqual(r2, "https://media.example/2.png")
+        # 2回目は host_cache にヒットし DNS 解決は1回のみ
+        resolver.assert_awaited_once()
+
+        # 失敗結果はキャッシュされない
+        failing_resolver = AsyncMock(side_effect=socket.gaierror("temp fail"))
+        fail_cache: dict[str, float] = {}
+        with patch.object(asyncio.get_running_loop(), "getaddrinfo", failing_resolver):
+            self.assertIsNone(
+                await images.validate_image_url("https://flaky.example/1.png", host_cache=fail_cache)
+            )
+        self.assertNotIn("flaky.example", fail_cache)
+
 
 if __name__ == "__main__":
     unittest.main()

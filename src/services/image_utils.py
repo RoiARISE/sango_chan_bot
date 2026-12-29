@@ -5,6 +5,7 @@ import io
 import ipaddress
 import logging
 import socket
+from time import monotonic
 
 import httpx
 from PIL import Image, ImageChops, ImageOps
@@ -13,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 MAX_IMAGES_COUNT = 3
 URL_VALIDATION_TIMEOUT_SECONDS = 20.0
+HOST_VALIDATION_CACHE_TTL_SECONDS = 60.0
 EMOJI_DOWNLOAD_TIMEOUT_SECONDS = 10.0
 EMOJI_MAX_DOWNLOAD_BYTES = 5 * 1024 * 1024
 EMOJI_MAX_REDIRECTS = 3
@@ -51,8 +53,16 @@ def _public_address(value: str) -> bool:
     )
 
 
-async def validate_image_url(url: str) -> str | None:
-    """公開HTTPSの画像URLか検証し、そのままAPIに渡せるURLを返す。"""
+async def validate_image_url(
+    url: str,
+    *,
+    host_cache: dict[str, float] | None = None,
+) -> str | None:
+    """公開HTTPSの画像URLか検証し、そのままAPIに渡せるURLを返す。
+
+    ``host_cache`` を渡すと、公開IPと確認済みのホストを短時間（最大60秒）再利用し、
+    同一ホストへの連続DNS解決（スキャン時など）を抑える。失敗結果はキャッシュしない。
+    """
     try:
         async with asyncio.timeout(URL_VALIDATION_TIMEOUT_SECONDS):
             original = httpx.URL(url)
@@ -60,6 +70,13 @@ async def validate_image_url(url: str) -> str | None:
                     or original.port not in (None, 443)):
                 raise ValueError("HTTPS media URL on port 443 required")
             host = original.host
+            now = monotonic()
+            if (
+                host_cache is not None
+                and (expires_at := host_cache.get(host)) is not None
+                and now < expires_at
+            ):
+                return str(original.copy_with(fragment=None))
             try:
                 ipaddress.ip_address(host)
                 addresses = [host]
@@ -70,6 +87,8 @@ async def validate_image_url(url: str) -> str | None:
                 addresses = [record[4][0] for record in records]
             if not addresses or not all(_public_address(addr) for addr in addresses):
                 raise ValueError("Non-public media destination")
+            if host_cache is not None:
+                host_cache[host] = now + HOST_VALIDATION_CACHE_TTL_SECONDS
             return str(original.copy_with(fragment=None))
     except Exception as error:
         # URLのクエリや内部応答、認証情報をログに残さない。
@@ -226,13 +245,23 @@ def _build_animated_contact_sheet_from_bytes(
         return None
 
 
-async def _download_emoji_bytes(validated_url: str) -> bytes | None:
+def create_emoji_http_client() -> httpx.AsyncClient:
+    """絵文字画像の連続取得で Keep-Alive 接続を再利用するための HTTP クライアントを返す。"""
+    return httpx.AsyncClient(follow_redirects=False)
+
+
+async def _download_emoji_bytes(
+    validated_url: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    host_cache: dict[str, float] | None = None,
+) -> bytes | None:
     """検証済みHTTPS URLからサイズ上限付き・リダイレクト毎SSRF検証付きで画像バイト列を取得する。"""
-    current_url = validated_url
-    async with httpx.AsyncClient(follow_redirects=False) as client:
+    async def _fetch_with(active_client: httpx.AsyncClient) -> bytes | None:
+        current_url = validated_url
         for _ in range(EMOJI_MAX_REDIRECTS + 1):
             try:
-                async with client.stream(
+                async with active_client.stream(
                     "GET",
                     current_url,
                     timeout=EMOJI_DOWNLOAD_TIMEOUT_SECONDS,
@@ -242,7 +271,9 @@ async def _download_emoji_bytes(validated_url: str) -> bytes | None:
                         if not location:
                             return None
                         next_url = str(httpx.URL(current_url).join(location))
-                        validated_next = await validate_image_url(next_url)
+                        validated_next = await validate_image_url(
+                            next_url, host_cache=host_cache
+                        )
                         if not validated_next:
                             return None
                         current_url = validated_next
@@ -265,16 +296,28 @@ async def _download_emoji_bytes(validated_url: str) -> bytes | None:
             except Exception as error:
                 logger.debug("絵文字画像の取得に失敗しました (%s)", type(error).__name__)
                 return None
-    return None
+        return None
+
+    if client is not None:
+        return await _fetch_with(client)
+    async with create_emoji_http_client() as own_client:
+        return await _fetch_with(own_client)
 
 
-async def prepare_emoji_image(url: str) -> PreparedEmojiImage | None:
+async def prepare_emoji_image(
+    url: str,
+    *,
+    client: httpx.AsyncClient | None = None,
+    host_cache: dict[str, float] | None = None,
+) -> PreparedEmojiImage | None:
     """カスタム絵文字URLを検証し、アニメーション画像なら4コマ合成 data URI に変換して返す。"""
-    validated_url = await validate_image_url(url)
+    validated_url = await validate_image_url(url, host_cache=host_cache)
     if not validated_url:
         return None
 
-    raw_bytes = await _download_emoji_bytes(validated_url)
+    raw_bytes = await _download_emoji_bytes(
+        validated_url, client=client, host_cache=host_cache
+    )
     if raw_bytes:
         animated = await asyncio.to_thread(
             _build_animated_contact_sheet_from_bytes, raw_bytes
