@@ -17,6 +17,13 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
+def _env_csv(name: str) -> tuple[str, ...]:
+    raw = os.getenv(name)
+    if not raw:
+        return ()
+    return tuple(item.strip() for item in raw.split(",") if item.strip())
+
+
 env_path = os.path.join(os.path.dirname(__file__), '..', '.env')
 load_dotenv(dotenv_path=env_path)
 
@@ -71,10 +78,23 @@ TIMELINE_MONOLOGUE_MIN_AUTHORS = 2
 TIMELINE_MONOLOGUE_POST_COOLDOWN_SECONDS = 10800.0
 TIMELINE_MONOLOGUE_EVAL_COOLDOWN_SECONDS = 1800.0
 
+# 自鯖カスタム絵文字の視覚認識・リアクション活用機能（未設定時は無効）
+CUSTOM_EMOJI_ENABLE = _env_flag('CUSTOM_EMOJI_ENABLE', default=False)
+CUSTOM_EMOJI_CATEGORIES = _env_csv('CUSTOM_EMOJI_CATEGORIES')
+CUSTOM_EMOJI_ALLOWLIST = _env_csv('CUSTOM_EMOJI_ALLOWLIST')
+CUSTOM_EMOJI_PALETTE_MAX = 40
+CUSTOM_EMOJI_CATALOG_TTL_SECONDS = 21600.0
+CUSTOM_EMOJI_VISUAL_MAX_TEXT_CHARS = 20
+CUSTOM_EMOJI_VISUAL_MAX_IMAGES = 2
+
 # --- ファイルパス ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 # 旧JSONデータ。SQLiteへの移行元としてのみ使用する。
 USER_DATA_FILE = os.path.join(BASE_DIR, '..', 'data', 'user_data.json')
 USER_DB_FILE = os.getenv(
     'USER_DB_FILE', os.path.join(BASE_DIR, '..', 'data', 'user_data.sqlite3')
+)
+CUSTOM_EMOJI_DESCRIPTIONS_FILE = os.getenv(
+    'CUSTOM_EMOJI_DESCRIPTIONS_FILE',
+    os.path.join(BASE_DIR, '..', 'data', 'emoji_descriptions.json'),
 )

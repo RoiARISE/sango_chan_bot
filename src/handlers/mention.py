@@ -8,7 +8,8 @@ from typing import Awaitable, Callable, cast
 from misskey import Misskey
 
 from .. import config, intents, responses, utils
-from ..services import image_utils, llm, speedtest, web_search
+from ..services import emoji_catalog as emoji_catalog_mod
+from ..services import image_utils, llm, openrouter, speedtest, web_search
 from ..services.note_poster import NotePoster
 from ..stores.user_store import UserStore
 from ..utils import create_mention_string
@@ -133,6 +134,7 @@ class MentionHandler:
         admin_id: str | None,
         cleanup_callback: Callable[[], Awaitable[tuple[int, int]]] | None = None,
         my_username: str | None = None,
+        emoji_catalog: emoji_catalog_mod.EmojiCatalog | None = None,
     ):
         self._msk = msk
         self._store = store
@@ -140,6 +142,10 @@ class MentionHandler:
         self._cleanup_callback = cleanup_callback
         self._my_username = (my_username or "").lstrip("@").strip().lower()
         self._note_poster = NotePoster(msk, my_id=getattr(store, "_my_id", None))
+        self._emoji_catalog = (
+            emoji_catalog if emoji_catalog is not None else emoji_catalog_mod.EmojiCatalog()
+        )
+        self._emoji_scan_lock = asyncio.Lock()
         self._todo_stop_events: dict[str, asyncio.Event] = {}
         # 同時実行数の確認と登録を競合させない
         self._todo_lock = asyncio.Lock()
@@ -166,6 +172,15 @@ class MentionHandler:
             return
         elif "クリーンアップ" in text:
             await self._handle_cleanup_command(note)
+            return
+        elif "絵文字カテゴリ一覧" in text:
+            await self._handle_emoji_categories_command(note)
+            return
+        elif "絵文字同期" in text:
+            await self._handle_emoji_sync_command(note)
+            return
+        elif "絵文字スキャン" in text:
+            await self._handle_emoji_scan_command(note)
             return
 
         user = note["user"]
@@ -344,6 +359,180 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="クリーンアップ機能が正しく設定されていないみたいだよ",
+            )
+
+    async def _handle_emoji_categories_command(self, note: dict) -> None:
+        if note["user"]["id"] != self._admin_id:
+            await self._note_poster.reply(
+                note,
+                text="この機能は使える人が限られてるんだ。ゴメンね",
+            )
+            return
+
+        if not config.CUSTOM_EMOJI_ENABLE:
+            await self._note_poster.reply(
+                note,
+                text="カスタム絵文字機能はいま無効になってるみたいだよ",
+            )
+            return
+
+        ok = await self._emoji_catalog.refresh()
+        self._emoji_catalog.load_descriptions()
+        if not ok and self._emoji_catalog.emoji_count == 0:
+            await self._note_poster.reply(
+                note,
+                text="ごめんね、カスタム絵文字一覧の取得に失敗しちゃったみたい……",
+            )
+            return
+
+        counts = self._emoji_catalog.category_counts()
+        palette_count = len(self._emoji_catalog.get_palette_emojis())
+        lines = [
+            f"自鯖のカスタム絵文字は合計 {self._emoji_catalog.emoji_count}件だよ"
+            f"（リアクションパレット: {palette_count}件 / 説明登録済み: {self._emoji_catalog.description_count}件）",
+            "",
+        ]
+        for cat, cnt in counts[:30]:
+            lines.append(f"・{cat}: {cnt}件")
+        if len(counts) > 30:
+            lines.append(f"……ほか {len(counts) - 30} カテゴリ")
+
+        await self._note_poster.reply(note, text="\n".join(lines))
+
+    async def _handle_emoji_sync_command(self, note: dict) -> None:
+        if note["user"]["id"] != self._admin_id:
+            await self._note_poster.reply(
+                note,
+                text="この機能は使える人が限られてるんだ。ゴメンね",
+            )
+            return
+
+        if not config.CUSTOM_EMOJI_ENABLE:
+            await self._note_poster.reply(
+                note,
+                text="カスタム絵文字機能はいま無効になってるみたいだよ",
+            )
+            return
+
+        ok = await self._emoji_catalog.refresh()
+        self._emoji_catalog.load_descriptions()
+        if not ok:
+            await self._note_poster.reply(
+                note,
+                text="ごめんね、カスタム絵文字の同期に失敗しちゃったみたい……",
+            )
+            return
+
+        palette_count = len(self._emoji_catalog.get_palette_emojis())
+        await self._note_poster.reply(
+            note,
+            text=(
+                f"カスタム絵文字を同期したよ！\n"
+                f"自鯖登録: {self._emoji_catalog.emoji_count}件 / "
+                f"パレット対象: {palette_count}件 / "
+                f"説明登録済み: {self._emoji_catalog.description_count}件"
+            ),
+        )
+
+    async def _handle_emoji_scan_command(self, note: dict) -> None:
+        if note["user"]["id"] != self._admin_id:
+            await self._note_poster.reply(
+                note,
+                text="この機能は使える人が限られてるんだ。ゴメンね",
+            )
+            return
+
+        if not config.CUSTOM_EMOJI_ENABLE:
+            await self._note_poster.reply(
+                note,
+                text="カスタム絵文字機能はいま無効になってるみたいだよ",
+            )
+            return
+
+        if not config.LLM_ENABLE:
+            await self._note_poster.reply(
+                note,
+                text="LLM機能が無効だから絵文字のスキャンはできないみたいだよ",
+            )
+            return
+
+        if self._emoji_scan_lock.locked():
+            await self._note_poster.reply(
+                note,
+                text="いま絵文字を確認中だから、少し待っててね……",
+            )
+            return
+
+        force = "強制" in (note.get("text") or "")
+
+        async with self._emoji_scan_lock:
+            await self._note_poster.reply(
+                note,
+                text="了解、カスタム絵文字を見て覚えるから少し待っててね……",
+            )
+            await self._emoji_catalog.refresh()
+            self._emoji_catalog.load_descriptions()
+
+            targets = self._emoji_catalog.get_palette_emojis()
+            if not targets:
+                await self._note_poster.reply(
+                    note,
+                    text=(
+                        "スキャン対象の絵文字が見つからなかったよ。"
+                        "CUSTOM_EMOJI_CATEGORIES か CUSTOM_EMOJI_ALLOWLIST を設定してみてね"
+                    ),
+                )
+                return
+
+            learned = 0
+            skipped = 0
+            failed = 0
+
+            for emoji in targets:
+                if not force and self._emoji_catalog.get_description(emoji.name):
+                    skipped += 1
+                    continue
+
+                if not emoji_catalog_mod.is_supported_emoji_image_url(emoji.url):
+                    failed += 1
+                    continue
+
+                validated_url = await image_utils.validate_image_url(emoji.url)
+                if not validated_url:
+                    failed += 1
+                    continue
+
+                desc = await openrouter.describe_custom_emoji(
+                    emoji.name,
+                    validated_url,
+                    category=emoji.category,
+                    aliases=emoji.aliases,
+                )
+                if desc:
+                    self._emoji_catalog.set_description(emoji.name, desc)
+                    learned += 1
+                else:
+                    failed += 1
+
+                await asyncio.sleep(0.5)
+
+            if learned > 0:
+                try:
+                    self._emoji_catalog.save_descriptions()
+                except Exception:
+                    logger.error("絵文字説明辞書の保存に失敗しました", exc_info=True)
+                    await self._note_poster.reply(
+                        note,
+                        text="絵文字の読み取りはできたけど、辞書の保存に失敗しちゃったみたい……",
+                    )
+                    return
+
+            await self._note_poster.reply(
+                note,
+                text=(
+                    f"終わったよー！\n"
+                    f"新規学習: {learned}件 / 既存スキップ: {skipped}件 / 失敗・非対応: {failed}件"
+                ),
             )
 
     async def _handle_nickname_set(self, note: dict) -> None:
@@ -1189,8 +1378,38 @@ class MentionHandler:
 
             # 画像URLはローカルで取得せず、検証したうえでAPIにそのまま渡す
             validated_image_urls = None
+            using_emoji_images = False
+            emoji_context = ""
+            reaction_emoji_palette = ""
+
             if image_urls and config.LLM_ENABLE:
                 validated_image_urls = await image_utils.validate_image_urls(image_urls)
+
+            if config.CUSTOM_EMOJI_ENABLE and config.LLM_ENABLE:
+                await self._emoji_catalog.ensure_loaded()
+                reaction_emoji_palette = self._emoji_catalog.build_reaction_palette_text()
+
+                # 直接添付画像も親ノート画像も無く、絵文字単体〜短文のときだけオンデマンド視覚認識
+                if not validated_image_urls:
+                    body_without_bot = self._strip_bot_mention(text)
+                    if emoji_catalog_mod.is_short_emoji_message(body_without_bot):
+                        tokens = emoji_catalog_mod.extract_custom_emoji_tokens(body_without_bot)
+                        raw_emoji_urls, emoji_meta = self._emoji_catalog.resolve_emoji_media(
+                            note, tokens
+                        )
+                        validated_emoji_urls: list[str] = []
+                        if raw_emoji_urls:
+                            validated_emoji_urls = await image_utils.validate_image_urls(
+                                raw_emoji_urls,
+                                max_count=config.CUSTOM_EMOJI_VISUAL_MAX_IMAGES,
+                            )
+                        if validated_emoji_urls:
+                            validated_image_urls = validated_emoji_urls
+                            using_emoji_images = True
+                        emoji_context = self._emoji_catalog.build_emoji_context(
+                            emoji_meta,
+                            has_attached_images=bool(validated_emoji_urls),
+                        )
 
             try:
                 result = await llm.run_llm(
@@ -1205,6 +1424,9 @@ class MentionHandler:
                     audience=audience,
                     reply_context=reply_context,
                     user_intro_context=user_intro_context,
+                    emoji_context=emoji_context,
+                    reaction_emoji_palette=reaction_emoji_palette,
+                    image_retry_on_error=using_emoji_images,
                     web_search_executor=web_search_executor,
                     web_search_hint=web_search_hint,
                 )
@@ -1214,6 +1436,8 @@ class MentionHandler:
 
             action = result.get("action", "reply")
             reaction = result.get("reaction") or "❤️"
+            if config.CUSTOM_EMOJI_ENABLE:
+                reaction = self._emoji_catalog.sanitize_reaction(reaction)
             reply_text = result.get("reply", "")
             reason = result.get("reason", "")
 

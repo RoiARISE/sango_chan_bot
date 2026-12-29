@@ -8,6 +8,7 @@ from misskey import Misskey
 
 from . import clock, config, responses
 from .handlers import FollowHandler, MentionHandler, TimelineHandler
+from .services.emoji_catalog import EmojiCatalog
 from .services.note_poster import NotePoster
 from .stores.user_store import UserStore
 
@@ -39,12 +40,14 @@ class MyBot:
         self._store.load()
 
         self._follow_handler = FollowHandler(msk, self._store)
+        self._emoji_catalog = EmojiCatalog()
         self._mention_handler = MentionHandler(
             msk,
             self._store,
             config.ADMIN_ID,
             cleanup_callback=self.run_manual_cleanup,
             my_username=self.my_username,
+            emoji_catalog=self._emoji_catalog,
         )
         self._timeline_handler = TimelineHandler(msk, self._store, self.my_id)
 
@@ -58,6 +61,8 @@ class MyBot:
             logger.error("起動ノートの投稿に失敗", exc_info=True)
 
         await asyncio.to_thread(self._store.sync_followings)
+        if config.CUSTOM_EMOJI_ENABLE:
+            await self._emoji_catalog.ensure_loaded()
 
         while True:
             try:

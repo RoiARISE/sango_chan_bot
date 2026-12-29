@@ -527,3 +527,53 @@ async def test_reasoning_effort_is_sent_only_when_configured(monkeypatch):
     with install_client(response=FakeResponse(body=choice(monologue_payload))):
         await openrouter.generate_timeline_monologue(["ねむい"])
     assert FakeClient.instances[0].request["json"]["reasoning_effort"] == "low"
+
+
+async def test_chat_with_history_includes_emoji_context_and_palette(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    payload = '{"action": "reply", "reaction": ":blob_03:", "reply": "かわいいね", "reason": "ok"}'
+
+    with install_client(response=FakeResponse(body=choice(payload))):
+        await openrouter.chat_with_history(
+            [{"role": "user", "content": ":blob_03:"}],
+            emoji_context="絵文字画像あり: :blob_03:",
+            reaction_emoji_palette="- :blob_03: — 布団にくるまる猫",
+        )
+
+    sys_msg = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert "# 受信したカスタム絵文字の参考情報" in sys_msg
+    assert "絵文字画像あり: :blob_03:" in sys_msg
+    assert "# リアクションに使える自鯖カスタム絵文字パレット" in sys_msg
+    assert "- :blob_03: — 布団にくるまる猫" in sys_msg
+    assert "リアクションのみに使ってください" in sys_msg
+
+    with install_client(response=FakeResponse(body=choice(payload))):
+        await openrouter.chat_with_history([{"role": "user", "content": "やあ"}])
+    plain_sys = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert "# 受信したカスタム絵文字の参考情報" not in plain_sys
+    assert "# リアクションに使える自鯖カスタム絵文字パレット" not in plain_sys
+
+
+async def test_describe_custom_emoji_sends_image_and_handles_errors(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+
+    with install_client(response=FakeResponse(body=choice("「布団にくるまって震える猫（寒い時）」"))):
+        desc = await openrouter.describe_custom_emoji(
+            "blob_03",
+            "https://cdn.example/blob_03.webp",
+            category="ねこ",
+            aliases=("cat",),
+        )
+
+    assert desc == "布団にくるまって震える猫（寒い時）"
+    sent_messages = FakeClient.instances[0].request["json"]["messages"]
+    assert sent_messages[0]["content"][1] == {
+        "type": "image_url",
+        "image_url": {"url": "https://cdn.example/blob_03.webp"},
+    }
+
+    with install_client(response=FakeResponse(status=400, body={"error": "bad image"})):
+        assert await openrouter.describe_custom_emoji("blob_03", "https://cdn.example/bad.gif") == ""
+
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", False)
+    assert await openrouter.describe_custom_emoji("blob_03", "https://cdn.example/blob_03.webp") == ""
