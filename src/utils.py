@@ -134,3 +134,15 @@ def create_mention_string(user: dict) -> str:
         return ""
     host = user.get("host")
     return f"@{username}@{host}" if host else f"@{username}"
+
+
+# プロフィール中の #nobot ハッシュタグ（全角＃・大文字小文字も許容）
+NOBOT_HASHTAG_RE = re.compile(
+    r"(?<![A-Za-z0-9])[#＃]nobot(?=$|[\s.,!?'\"#:/【】<>\]\)」）])",
+    re.IGNORECASE,
+)
+
+
+def has_nobot_tag(description: str | None) -> bool:
+    """プロフィール文に #nobot ハッシュタグが含まれるかどうかを返す。"""
+    return NOBOT_HASHTAG_RE.search(description or "") is not None

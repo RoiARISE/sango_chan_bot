@@ -504,3 +504,31 @@ async def test_reply_turn_4_convo_context_encourages_fadeout():
     assert "4 ターン目" in convo_context
     assert "フェードアウト" in convo_context
     assert "新規メンション" not in convo_context
+
+
+async def test_reply_context_is_passed_without_polluting_history_or_profile(store):
+    chat = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "きれいだね", "reason": "ok"}
+    )
+    update = mock.AsyncMock()
+    third_party_ctx = "[アリス]: 第三者の秘密じゃない公開発言"
+
+    with mock.patch.object(llm, "PROFILE_UPDATE_DELAY", 0.01), \
+         mock.patch.object(llm.openrouter, "chat_with_history", chat), \
+         mock.patch.object(llm, "_update_user_profile_in_background", update):
+        await llm.run_llm(
+            "user-1",
+            "みー",
+            "これどう思う？",
+            is_reply=False,
+            store=store,
+            audience=Audience("public"),
+            reply_context=third_party_ctx,
+        )
+        await asyncio.sleep(0.04)
+
+    assert chat.await_args.kwargs["reply_context"] == third_party_ctx
+    assert all(third_party_ctx not in m["content"] for m in llm.user_memories["user-1"])
+    update.assert_awaited_once()
+    analyzed_history = update.await_args.args[2]
+    assert all("アリス" not in m["content"] for m in analyzed_history)

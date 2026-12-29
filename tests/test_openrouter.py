@@ -147,6 +147,21 @@ async def test_chat_injects_intent_hint_and_requires_a_reply(monkeypatch):
     assert "必ず action は \"reply\"" in system
 
 
+async def test_chat_injects_reply_context_into_system_prompt(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    response = FakeResponse(body=choice('{"action":"reply","reply":"きれいだね"}'))
+
+    with install_client(response=response):
+        await openrouter.chat_with_history(
+            [{"role": "user", "content": "これどう思う？"}],
+            reply_context="[アリス]: 夕焼けがきれい！",
+        )
+
+    system = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert "# 呼び出されたリプライ元の会話（参考情報）" in system
+    assert "[アリス]: 夕焼けがきれい！" in system
+
+
 async def test_chat_turns_the_last_user_message_into_multimodal(monkeypatch):
     monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
     response = FakeResponse(body=choice('{"action":"reply","reply":"かわいい"}'))

@@ -2,6 +2,7 @@ import asyncio
 import logging
 import random
 import re
+from time import monotonic
 from typing import Awaitable, Callable, cast
 
 from misskey import Misskey
@@ -12,6 +13,11 @@ from ..stores.user_store import UserStore
 from ..utils import create_mention_string
 
 logger = logging.getLogger(__name__)
+
+# リプライ元の会話ツリーを遡る最大件数と1件あたりの最大文字数
+MAX_REPLY_CONTEXT_DEPTH = 5
+MAX_REPLY_CONTEXT_CHARS_PER_NOTE = 300
+NOBOT_CACHE_TTL = 600.0
 
 
 import misskey.exceptions
@@ -47,6 +53,8 @@ class MentionHandler:
         self._todo_stop_events: dict[str, asyncio.Event] = {}
         # 同時実行数の確認と登録を競合させない
         self._todo_lock = asyncio.Lock()
+        # user_id -> (判定時刻, nobot かどうか)
+        self._nobot_cache: dict[str, tuple[float, bool]] = {}
 
     @staticmethod
     def _reply_audience_kwargs(note: dict) -> dict:
@@ -633,6 +641,137 @@ class MentionHandler:
         is_reply, _ = await self._resolve_reply_parent(note)
         return is_reply
 
+    async def _is_nobot_user(self, user: dict) -> bool:
+        """プロフィールに #nobot ハッシュタグが含まれるユーザーかどうかを返す（取得失敗時は fail-closed）。"""
+        user_id = user.get("id")
+        if not user_id:
+            return True
+
+        cached = self._nobot_cache.get(user_id)
+        if cached is not None:
+            checked_at, is_nobot = cached
+            if monotonic() - checked_at < NOBOT_CACHE_TTL:
+                return is_nobot
+
+        description = user.get("description")
+        if description is None:
+            try:
+                profile = await asyncio.to_thread(self._msk.users_show, user_id=user_id)
+            except Exception:
+                logger.warning(
+                    "プロフィール取得に失敗したため親ノート参照をスキップします: %s",
+                    user.get("username") or user_id,
+                    exc_info=True,
+                )
+                return True
+            if isinstance(profile, dict):
+                description = profile.get("description")
+
+        is_nobot = utils.has_nobot_tag(description)
+        self._nobot_cache[user_id] = (monotonic(), is_nobot)
+        return is_nobot
+
+    async def _fetch_reply_context(
+        self,
+        note: dict,
+        current_audience: utils.Audience,
+        first_parent: dict | None = None,
+    ) -> tuple[str, list[str], bool]:
+        """リプライ元の上の会話ツリー（最大 MAX_REPLY_CONTEXT_DEPTH 件）と直近親ノートの画像を取得する。
+
+        第三者ノートは public / home のみ許可し、followers / specified / #nobot / CW 不一致 /
+        取得失敗に当たった時点でその手前で打ち切る（fail-closed）。
+        """
+        my_id = getattr(self._store, "_my_id", None)
+        caller_id = note["user"]["id"]
+        caller_has_cw = bool(note.get("cw"))
+        next_id = note.get("replyId")
+        visited: set[str] = set()
+        if note.get("id"):
+            visited.add(note["id"])
+
+        ancestors: list[dict] = []
+        parent_images: list[str] = []
+        parent_sensitive = False
+
+        for depth in range(MAX_REPLY_CONTEXT_DEPTH):
+            if not next_id or next_id in visited:
+                break
+            visited.add(next_id)
+
+            ancestor: dict | None = None
+            if depth == 0 and isinstance(first_parent, dict):
+                ancestor = first_parent
+            elif depth == 0 and isinstance(note.get("reply"), dict):
+                embedded = note["reply"]
+                embedded_uid = embedded.get("userId") or (embedded.get("user") or {}).get("id")
+                if "visibility" in embedded:
+                    embedded_aud = utils.Audience.from_note(embedded, my_id)
+                    if embedded_uid != my_id and not embedded_aud.is_public:
+                        break
+                    if "text" in embedded or "files" in embedded:
+                        ancestor = embedded
+
+            if ancestor is None:
+                try:
+                    fetched = await asyncio.to_thread(self._msk.notes_show, note_id=next_id)
+                except Exception as e:
+                    logger.debug("親会話ノート取得エラー (%s): %s", next_id, e)
+                    break
+                if not isinstance(fetched, dict):
+                    break
+                ancestor = fetched
+
+            if not ancestor or not ancestor.get("visibility"):
+                break
+
+            ancestor_user = ancestor.get("user") if isinstance(ancestor.get("user"), dict) else {}
+            ancestor_uid = ancestor.get("userId") or ancestor_user.get("id")
+            if not ancestor_uid:
+                break
+
+            ancestor_audience = utils.Audience.from_note(ancestor, my_id)
+            if ancestor_uid == my_id:
+                if not ancestor_audience.covers(current_audience):
+                    break
+            elif not ancestor_audience.is_public:
+                break
+
+            # 呼び出しノートに CW が無いのに祖先ノートに CW がある場合はネタバレ防止のため打ち切る
+            if ancestor.get("cw") and not caller_has_cw:
+                break
+
+            # 第三者ユーザーの #nobot を尊重（取得失敗時も fail-closed で打ち切る）
+            if ancestor_uid != my_id and ancestor_uid != caller_id:
+                user_for_check = dict(ancestor_user)
+                user_for_check.setdefault("id", ancestor_uid)
+                if await self._is_nobot_user(user_for_check):
+                    break
+
+            ancestors.append(ancestor)
+            if depth == 0:
+                parent_images, parent_sensitive = self._extract_images_from_note(ancestor)
+
+            next_id = ancestor.get("replyId")
+
+        lines: list[str] = []
+        for anc in reversed(ancestors):
+            anc_user = anc.get("user") if isinstance(anc.get("user"), dict) else {}
+            anc_uid = anc.get("userId") or anc_user.get("id") or ""
+            speaker = "さんご" if anc_uid == my_id else self._store.get_display_name(anc_uid, anc_user)
+            body = (anc.get("text") or "").strip()
+            if not body:
+                imgs, _ = self._extract_images_from_note(anc)
+                if imgs:
+                    body = "（画像が添付されています）"
+            if not body:
+                continue
+            if len(body) > MAX_REPLY_CONTEXT_CHARS_PER_NOTE:
+                body = body[:MAX_REPLY_CONTEXT_CHARS_PER_NOTE] + "…"
+            lines.append(f"[{speaker}]: {body}")
+
+        return "\n".join(lines), parent_images, parent_sensitive
+
     async def _handle_intent(
         self,
         note: dict,
@@ -687,13 +826,23 @@ class MentionHandler:
             # リプライ先が bot 自身のノートのときだけ会話スレッドを継続する
             is_reply, parent_note = await self._resolve_reply_parent(note)
 
-            # 画像URLの特定（直接添付画像、または bot 宛てリプライの親ノートの画像）
+            # 画像URLおよび第三者ノートへのリプライ時の参考コンテキストを特定
             image_urls = list(direct_images) if direct_images else []
             has_sensitive = direct_sensitive
-            if not image_urls and is_reply and note.get("replyId"):
-                image_urls, has_sensitive = await self._fetch_parent_images(
-                    note["replyId"], audience, parent_note=parent_note
+            reply_context = ""
+
+            if is_reply and note.get("replyId"):
+                if not image_urls:
+                    image_urls, has_sensitive = await self._fetch_parent_images(
+                        note["replyId"], audience, parent_note=parent_note
+                    )
+            elif not is_reply and note.get("replyId"):
+                reply_context, parent_images, parent_sensitive = await self._fetch_reply_context(
+                    note, audience, first_parent=parent_note
                 )
+                if not image_urls and parent_images:
+                    image_urls = parent_images
+                    has_sensitive = parent_sensitive
 
             # 画像URLはローカルで取得せず、検証したうえでAPIにそのまま渡す
             validated_image_urls = None
@@ -710,6 +859,7 @@ class MentionHandler:
                 has_sensitive_image=has_sensitive,
                 intent_hint=intent_hint or "",
                 audience=audience,
+                reply_context=reply_context,
             )
 
             action = result.get("action", "reply")

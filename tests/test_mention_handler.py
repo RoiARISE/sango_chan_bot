@@ -530,15 +530,18 @@ def _llm_reply() -> dict:
     return {"action": "reply", "reaction": "❤️", "reply": "やあ", "reason": ""}
 
 
-async def test_reply_to_third_party_starts_new_conversation_without_parent_images(handler, msk):
-    """第三者のノートへの返信ではスレッドを継続せず、親画像も取得しない（Issue #37）。"""
+@pytest.mark.parametrize("visibility", ["followers", "specified"])
+async def test_reply_to_third_party_private_note_skips_context_and_parent_images(
+    handler, msk, visibility
+):
+    """第三者の非公開ノートへの返信ではスレッドを継続せず、親文脈も親画像も取得しない（Issue #37 / #35 案4）。"""
     run_llm = mock.AsyncMock(return_value=_llm_reply())
     validate_images = mock.AsyncMock(return_value=["https://media.example/parent.png"])
     note = fakes.note(
         nid="n1",
         text="@bot これどう思う？",
         replyId="parent-1",
-        reply={"userId": "other"},
+        reply={"userId": "other", "visibility": visibility},
     )
 
     with mock.patch.object(mention.llm, "run_llm", run_llm), \
@@ -548,8 +551,200 @@ async def test_reply_to_third_party_starts_new_conversation_without_parent_image
 
     assert run_llm.await_args.kwargs["is_reply"] is False
     assert run_llm.await_args.kwargs["image_urls"] is None
+    assert run_llm.await_args.kwargs["reply_context"] == ""
     assert not any(name == "notes_show" for name, _ in msk.calls)
     validate_images.assert_not_awaited()
+
+
+@pytest.mark.parametrize("visibility", ["public", "home"])
+async def test_reply_to_third_party_public_note_passes_reply_context_and_parent_image(
+    handler, msk, visibility
+):
+    """第三者の公開(public/home)ノートへの返信では新規会話としつつ、単発参考コンテキストと親画像を渡す（Issue #35 案4）。"""
+    msk.relation["description"] = ""
+    msk.parent_note = {
+        "id": "parent-1",
+        "userId": "other",
+        "user": {"id": "other", "username": "alice", "name": "アリス"},
+        "visibility": visibility,
+        "text": "すごくきれいな夕焼けだよ！",
+        "files": [{"type": "image/png", "url": "https://media.example/sunset.png"}],
+    }
+    run_llm = mock.AsyncMock(return_value=_llm_reply())
+    validate_images = mock.AsyncMock(return_value=["https://media.example/sunset.png"])
+    note = fakes.note(
+        nid="n1",
+        text="@bot これどう思う？",
+        replyId="parent-1",
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm), \
+         mock.patch.object(mention.image_utils, "validate_image_urls", validate_images):
+        await handler._handle_llm(note)
+        assert await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["is_reply"] is False
+    assert run_llm.await_args.kwargs["image_urls"] == ["https://media.example/sunset.png"]
+    assert "[アリス]: すごくきれいな夕焼けだよ！" in run_llm.await_args.kwargs["reply_context"]
+    validate_images.assert_awaited_once_with(["https://media.example/sunset.png"])
+
+
+async def test_reply_context_walks_up_to_max_depth_in_chronological_order(handler, msk):
+    """最大5件まで親方向へ遡り、時系列順（古い→新しい）で reply_context を組み立てる。"""
+    msk.relation["description"] = ""
+    chain = {
+        f"p{i}": {
+            "id": f"p{i}",
+            "userId": f"u{i}",
+            "user": {"id": f"u{i}", "username": f"user{i}", "name": f"ユーザー{i}"},
+            "visibility": "public",
+            "text": f"発言{i}",
+            "replyId": f"p{i + 1}" if i < 7 else None,
+            "files": [],
+        }
+        for i in range(1, 8)
+    }
+    msk.notes_show = mock.Mock(side_effect=lambda note_id: dict(chain[note_id]))
+    run_llm = mock.AsyncMock(return_value=_llm_reply())
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(nid="n1", text="@bot まとめお願い", replyId="p1"))
+        assert await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    ctx = run_llm.await_args.kwargs["reply_context"]
+    lines = ctx.splitlines()
+    assert len(lines) == mention.MAX_REPLY_CONTEXT_DEPTH
+    assert lines == [
+        "[ユーザー5]: 発言5",
+        "[ユーザー4]: 発言4",
+        "[ユーザー3]: 発言3",
+        "[ユーザー2]: 発言2",
+        "[ユーザー1]: 発言1",
+    ]
+    assert "発言6" not in ctx
+    assert "発言7" not in ctx
+
+
+@pytest.mark.parametrize(
+    "grandparent_override",
+    [
+        {"visibility": "followers"},
+        {"visibility": "specified", "visibleUserIds": ["u2"]},
+        {"cw": "ネタバレ"},
+    ],
+)
+async def test_reply_context_stops_before_restricted_or_cw_ancestor(
+    handler, msk, grandparent_override
+):
+    """遡り途中で followers / specified / CW に当たったら、その手前で打ち切る。"""
+    msk.relation["description"] = ""
+    gp = {
+        "id": "p2",
+        "userId": "u2",
+        "user": {"id": "u2", "username": "u2", "name": "祖父"},
+        "visibility": "public",
+        "text": "見えてはいけない発言",
+        "replyId": "p3",
+        "files": [],
+    }
+    gp.update(grandparent_override)
+    chain = {
+        "p1": {
+            "id": "p1",
+            "userId": "u1",
+            "user": {"id": "u1", "username": "u1", "name": "親"},
+            "visibility": "public",
+            "text": "公開の親発言",
+            "replyId": "p2",
+            "files": [],
+        },
+        "p2": gp,
+        "p3": {
+            "id": "p3",
+            "userId": "u3",
+            "user": {"id": "u3", "username": "u3", "name": "曾祖父"},
+            "visibility": "public",
+            "text": "さらに上の発言",
+            "replyId": None,
+            "files": [],
+        },
+    }
+    msk.notes_show = mock.Mock(side_effect=lambda note_id: dict(chain[note_id]))
+    run_llm = mock.AsyncMock(return_value=_llm_reply())
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(nid="n1", text="@bot どう思う？", replyId="p1"))
+        assert await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    ctx = run_llm.await_args.kwargs["reply_context"]
+    assert ctx == "[親]: 公開の親発言"
+    assert "見えてはいけない発言" not in ctx
+    assert "さらに上の発言" not in ctx
+
+
+async def test_reply_context_stops_before_nobot_or_profile_error(handler, msk):
+    """第三者が #nobot またはプロフィール取得失敗のとき手前で打ち切り、画像も取得しない。"""
+    msk.parent_note = {
+        "id": "parent-1",
+        "userId": "other",
+        "user": {"id": "other", "username": "nb", "name": "拒否さん"},
+        "visibility": "public",
+        "text": "読まれたくない話",
+        "files": [{"type": "image/png", "url": "https://media.example/secret.png"}],
+    }
+    msk.relation["description"] = "bot禁止 #nobot"
+    run_llm = mock.AsyncMock(return_value=_llm_reply())
+    validate_images = mock.AsyncMock(return_value=["https://media.example/secret.png"])
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm), \
+         mock.patch.object(mention.image_utils, "validate_image_urls", validate_images):
+        await handler._handle_llm(fakes.note(nid="n1", text="@bot みて", replyId="parent-1"))
+        assert await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["reply_context"] == ""
+    assert run_llm.await_args.kwargs["image_urls"] is None
+    validate_images.assert_not_awaited()
+
+    # 別ユーザーで users_show が失敗した場合も fail-closed
+    msk.parent_note["userId"] = "other-2"
+    msk.parent_note["user"] = {"id": "other-2", "username": "err", "name": "エラーさん"}
+    run_llm.reset_mock()
+    with mock.patch.object(msk, "users_show", side_effect=RuntimeError("down")), \
+         mock.patch.object(mention.llm, "run_llm", run_llm), \
+         mock.patch.object(mention.image_utils, "validate_image_urls", validate_images):
+        await handler._handle_llm(fakes.note(nid="n2", text="@bot みて", replyId="parent-1"))
+        assert await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["reply_context"] == ""
+    assert run_llm.await_args.kwargs["image_urls"] is None
+    validate_images.assert_not_awaited()
+
+
+async def test_direct_attachment_takes_priority_over_third_party_parent_image(handler, msk):
+    """メンションに直接添付画像がある場合はそれを優先しつつ、親テキスト文脈は渡す。"""
+    msk.relation["description"] = ""
+    msk.parent_note = {
+        "id": "parent-1",
+        "userId": "other",
+        "user": {"id": "other", "username": "alice", "name": "アリス"},
+        "visibility": "public",
+        "text": "親のテキスト",
+        "files": [{"type": "image/png", "url": "https://media.example/parent.png"}],
+    }
+    run_llm = mock.AsyncMock(return_value=_llm_reply())
+    validate_images = mock.AsyncMock(return_value=["https://media.example/direct.png"])
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm), \
+         mock.patch.object(mention.image_utils, "validate_image_urls", validate_images):
+        await handler._handle_llm(
+            fakes.note(nid="n1", text="@bot こっちも見て", replyId="parent-1"),
+            direct_images=["https://media.example/direct.png"],
+        )
+        assert await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    validate_images.assert_awaited_once_with(["https://media.example/direct.png"])
+    assert run_llm.await_args.kwargs["image_urls"] == ["https://media.example/direct.png"]
+    assert "[アリス]: 親のテキスト" in run_llm.await_args.kwargs["reply_context"]
 
 
 async def test_reply_to_bot_continues_conversation_with_parent_images(handler, msk):
