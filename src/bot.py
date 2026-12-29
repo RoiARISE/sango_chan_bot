@@ -53,10 +53,7 @@ class MyBot:
     async def main_task(self):
         """ボットを起動し、WebSocketに接続する"""
         try:
-            await self.note_poster.standalone(
-                "うーん、うとうとしちゃってたみたい……？",
-                truncate=False,
-            )
+            await self.note_poster.standalone("うーん、うとうとしちゃってたみたい……？")
         except Exception:
             logger.error("起動ノートの投稿に失敗", exc_info=True)
 
@@ -114,10 +111,7 @@ class MyBot:
             hour = next_hour.hour
             if hour in responses.SIGNALS:
                 try:
-                    await self.note_poster.standalone(
-                        responses.SIGNALS[hour],
-                        truncate=False,
-                    )
+                    await self.note_poster.standalone(responses.SIGNALS[hour])
                     logger.info("時報投稿: %d時", hour)
                 except Exception:
                     logger.error("時報投稿に失敗", exc_info=True)

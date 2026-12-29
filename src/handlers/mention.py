@@ -154,16 +154,6 @@ class MentionHandler:
     async def _send_reply(self, note: dict, text: str, **kwargs) -> dict:
         return await self._note_poster.reply(note, text, **kwargs)
 
-    @staticmethod
-    def _legacy_reply_overrides(note: dict) -> dict:
-        """移行前の直接呼び出しの引数（CWなし・切り詰めなし・specified宛先なし）を保つ一時上書き。"""
-        visibility, forced = utils.reply_audience(note)
-        overrides = {"cw": None, "truncate": False}
-        if visibility == "specified" and forced is None:
-            overrides["visible_user_ids"] = None
-        return overrides
-
-
     async def handle(self, note: dict) -> None:
         """メンションを受け取ったときの処理"""
         text = note.get("text") or ""
@@ -224,10 +214,7 @@ class MentionHandler:
             await asyncio.sleep(1)
             await self._send_reply(note, text="チョココーヒー よりもあ・な・た♪")
             await asyncio.sleep(10)
-            await self._note_poster.standalone(
-                "さっきのなに……？",
-                truncate=False,
-            )
+            await self._note_poster.standalone("さっきのなに……？")
         elif re.search(r"(\d+)d(\d+)", text.lower()):
             await self._handle_dice(note)
         elif intent is not None:
@@ -248,7 +235,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="ごめんね、今ちょっと調子が悪いみたい……",
-                **self._legacy_reply_overrides(note),
             )
             return
 
@@ -256,7 +242,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="……だれ？",
-                **self._legacy_reply_overrides(note),
             )
             return
 
@@ -265,7 +250,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text=f"{name}さん、もうフォローしてるよー",
-                **self._legacy_reply_overrides(note),
             )
             return
 
@@ -279,7 +263,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text=f"{mention} フォローバックしたよ、{name}さん。これからよろしくね",
-                **self._legacy_reply_overrides(note),
             )
             logger.info("%s さんをフォローしました", name)
         except Exception:
@@ -287,7 +270,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="フォローしようとしたけど、うまくいかなかったみたい……",
-                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_unfollow_request(self, note: dict) -> None:
@@ -301,7 +283,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="ごめんね、今ちょっと調子が悪いみたい……",
-                **self._legacy_reply_overrides(note),
             )
             return
 
@@ -310,7 +291,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text=f"{mention} さよなら、になっちゃうのかな……",
-                **self._legacy_reply_overrides(note),
             )
             await asyncio.sleep(10)
             try:
@@ -323,14 +303,12 @@ class MentionHandler:
                 await self._note_poster.reply(
                     note,
                     text="フォロー解除しようとしたけど、うまくいかなかったみたい……",
-                    **self._legacy_reply_overrides(note),
                 )
         else:
             mention = create_mention_string(user)
             await self._note_poster.reply(
                 note,
                 text=f"{mention} もともとフォローしてないよー",
-                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_cleanup_command(self, note: dict) -> None:
@@ -341,14 +319,12 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="この機能は使える人が限られてるんだ。ゴメンね",
-                **self._legacy_reply_overrides(note),
             )
             return
 
         await self._note_poster.reply(
             note,
             text="関係性のクリーンアップを確認するから、少し待っててね……",
-            **self._legacy_reply_overrides(note),
         )
 
         if self._cleanup_callback:
@@ -357,20 +333,17 @@ class MentionHandler:
                 await self._note_poster.reply(
                     note,
                     text=f"終わったよー\n検証対象: {checked_count}人\n削除/解除対象: {removed_count}人",
-                    **self._legacy_reply_overrides(note),
                 )
             except Exception:
                 logger.error("手動クリーンアップ実行エラー", exc_info=True)
                 await self._note_poster.reply(
                     note,
                     text="ごめん、クリーンアップ中にエラーが発生しちゃったみたい……",
-                    **self._legacy_reply_overrides(note),
                 )
         else:
             await self._note_poster.reply(
                 note,
                 text="クリーンアップ機能が正しく設定されていないみたいだよ",
-                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_nickname_set(self, note: dict) -> None:
@@ -383,14 +356,12 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="えっと、名前がうまく聞き取れなかったかも……",
-                **self._legacy_reply_overrides(note),
             )
             return
         if len(nickname) > config.MAX_NICKNAME_LENGTH:
             await self._note_poster.reply(
                 note,
                 text=f"えぇっと、その名前はちょっと長いかも……\n{config.MAX_NICKNAME_LENGTH}文字以内にしてほしいな",
-                **self._legacy_reply_overrides(note),
             )
             return
         sanitized = utils.sanitize_nickname(nickname)
@@ -398,14 +369,12 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="えぇっと、その名前はちょっと……、だめかも……",
-                **self._legacy_reply_overrides(note),
             )
             return
         self._store.set_nickname(user_id, sanitized, user.get("username", ""))
         await self._note_poster.reply(
             note,
             text=f"わかった。これからは{sanitized}さんって呼ぶね\nこれからもよろしくね、{sanitized}さん",
-            **self._legacy_reply_overrides(note),
         )
         logger.info("あだ名を登録: %s -> %s", user_id, sanitized)
 
@@ -425,14 +394,12 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text=f"うん、「{old_nickname}」さんって呼び方は忘れたよ。これからは{new_name}さんって呼ぶね",
-                **self._legacy_reply_overrides(note),
             )
             logger.info("あだ名をリセット: %s", user_id)
         else:
             await self._note_poster.reply(
                 note,
                 text="もともと特別な呼び名は登録されていないみたいだよ",
-                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_speedtest(self, note: dict) -> None:
@@ -443,14 +410,12 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="この機能は使える人が限られてるんだ。ゴメンね",
-                **self._legacy_reply_overrides(note),
             )
             return
 
         await self._note_poster.reply(
             note,
             text="了解。じゃあ計測してくるね",
-            **self._legacy_reply_overrides(note),
         )
         try:
             speedtest_task = asyncio.create_task(
@@ -460,7 +425,6 @@ class MentionHandler:
             await self._note_poster.reply(
                 note,
                 text="計測中だよ、いまは話しかけないでね……",
-                **self._legacy_reply_overrides(note),
             )
             speed_result = await speedtest_task
 
@@ -471,27 +435,23 @@ class MentionHandler:
                 await self._note_poster.renote(
                     note,
                     text=speed_result,
-                    truncate=False,
                 )
             else:
                 await self._note_poster.reply(
                     note,
                     text=speed_result,
-                    **self._legacy_reply_overrides(note),
                 )
         except asyncio.TimeoutError:
             logger.error("Speedtest エラー: タイムアウト")
             await self._note_poster.reply(
                 note,
                 text="ごめん、計測が1分経っても終わらないみたい……",
-                **self._legacy_reply_overrides(note),
             )
         except Exception:
             logger.error("Speedtest エラー", exc_info=True)
             await self._note_poster.reply(
                 note,
                 text="何かがおかしいかも……、もう一度やってみて？",
-                **self._legacy_reply_overrides(note),
             )
 
     def _active_todo_count(self, user_id: str | None = None) -> int:
@@ -565,7 +525,6 @@ class MentionHandler:
                     result = await self._note_poster.reply(
                         note,
                         text=text_to_send,
-                        **self._legacy_reply_overrides(note),
                     )
 
                     # リマインダーのノートIDを追跡（「やった」返信の検知用）

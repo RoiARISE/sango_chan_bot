@@ -20,6 +20,5 @@ class FollowHandler:
         mention = create_mention_string(user)
         await self._note_poster.standalone(
             f"フォローありがとうございます、{mention}さん\n「フォローして」とメンションしながら投稿すると、フォローバックするよ",
-            truncate=False,
         )
         logger.info("フォローされました: %s", mention)

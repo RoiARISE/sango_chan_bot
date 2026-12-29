@@ -138,6 +138,22 @@ async def test_follow_request_narrows_followers_to_the_author(handler, msk):
     assert reply["visible_user_ids"] == ["author"]
 
 
+async def test_follow_request_specified_reply_keeps_recipients_without_bot(handler, msk):
+    msk.relation = {"isFollowed": True, "isFollowing": True}
+
+    await handler._handle_follow_request(fakes.note(
+        nid="n1",
+        user_id="author",
+        text="@bot フォローして",
+        visibility="specified",
+        visibleUserIds=["author", "bot-id", "other"],
+    ))
+
+    reply = msk.created_notes()[-1]
+    assert reply["visibility"] == "specified"
+    assert set(reply["visible_user_ids"]) == {"author", "other"}
+
+
 async def test_follow_request_follows_back_and_registers_user(handler, msk, store):
     msk.relation = {"isFollowed": True, "isFollowing": False}
 
@@ -387,6 +403,26 @@ async def test_speedtest_error_result_is_reported(handler, msk):
         )
 
     assert "何かがおかしいかも" in msk.created_notes()[-1]["text"]
+
+
+async def test_speedtest_non_public_long_result_is_truncated(handler, msk):
+    result = "あ" * 3500
+
+    with mock.patch.object(mention.speedtest, "run_speedtest", mock.AsyncMock(return_value=result)), \
+         mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
+        await handler._handle_speedtest(
+            fakes.note(
+                nid="cmd",
+                user_id="admin-id",
+                text="@bot 回線速度を計測して",
+                visibility="specified",
+                visibleUserIds=["admin-id"],
+            )
+        )
+
+    sent = msk.created_notes()[-1]["text"]
+    assert len(sent) == 3000
+    assert sent.endswith("（※文字数制限のため途中までを表示しています）")
 
 
 # ---------------------------------------------------------------------------

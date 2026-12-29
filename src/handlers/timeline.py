@@ -11,7 +11,7 @@ from .. import clock, config
 from ..services import openrouter
 from ..services.note_poster import NotePoster
 from ..stores.user_store import UserStore
-from ..utils import Audience, reply_audience
+from ..utils import Audience
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +109,6 @@ class TimelineHandler:
         text = note["text"]
         user = note["user"]
         user_id = user["id"]
-        vis, forced_visible_ids = reply_audience(note)
 
         # メンション処理は MentionHandler が担当
         if self._my_id in note.get("mentions", []):
@@ -129,13 +128,9 @@ class TimelineHandler:
                         )
                         return
                     name = self._store.get_display_name(user_id, user)
-                    overrides = {"cw": None, "truncate": False}
-                    if vis == "specified" and forced_visible_ids is None:
-                        overrides["visible_user_ids"] = None
                     await self._note_poster.reply(
                         note,
                         text=f"呼んだ？ {name}さん",
-                        **overrides,
                     )
                     return
 
@@ -245,7 +240,7 @@ class TimelineHandler:
                 post_text = post_text[:MONOLOGUE_OUTPUT_MAX_CHARS]
 
             try:
-                await self._note_poster.standalone(post_text, truncate=False)
+                await self._note_poster.standalone(post_text)
             except Exception:
                 logger.error("タイムライン独り言の投稿に失敗しました", exc_info=True)
                 return
