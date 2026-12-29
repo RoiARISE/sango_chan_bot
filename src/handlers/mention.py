@@ -423,14 +423,22 @@ class MentionHandler:
             )
             return
 
+        pruned = self._emoji_catalog.prune_sensitive_descriptions()
+        if pruned > 0:
+            try:
+                self._emoji_catalog.save_descriptions()
+            except Exception:
+                logger.warning("センシティブ除外後の辞書保存に失敗しました", exc_info=True)
+
         palette_count = len(self._emoji_catalog.get_palette_emojis())
+        pruned_part = f" / センシティブ辞書削除: {pruned}件" if pruned > 0 else ""
         await self._note_poster.reply(
             note,
             text=(
                 f"カスタム絵文字を同期したよ！\n"
                 f"自鯖登録: {self._emoji_catalog.emoji_count}件 / "
                 f"パレット対象: {palette_count}件 / "
-                f"説明登録済み: {self._emoji_catalog.description_count}件"
+                f"説明登録済み: {self._emoji_catalog.description_count}件{pruned_part}"
             ),
         )
 
@@ -464,18 +472,26 @@ class MentionHandler:
             return
 
         raw_text = note.get("text") or ""
-        scan_all = "全件" in raw_text
-        force = "強制" in raw_text
+        scan_animated = ("アニメ" in raw_text) or ("動画" in raw_text)
+        scan_all = ("全件" in raw_text) or scan_animated
+        force = ("強制" in raw_text) or scan_animated
 
         async with self._emoji_scan_lock:
-            start_msg = (
-                "了解、自鯖のカスタム絵文字を全件まとめて見て覚えるから少し待っててね……"
-                if scan_all
-                else "了解、カスタム絵文字を見て覚えるから少し待っててね……"
-            )
+            if scan_animated:
+                start_msg = "了解、アニメーション絵文字を探してコマ送りで覚え直すから少し待っててね……"
+            elif scan_all:
+                start_msg = "了解、自鯖のカスタム絵文字を全件まとめて見て覚えるから少し待っててね……"
+            else:
+                start_msg = "了解、カスタム絵文字を見て覚えるから少し待っててね……"
             await self._note_poster.reply(note, text=start_msg)
             await self._emoji_catalog.refresh()
             self._emoji_catalog.load_descriptions()
+            pruned_sensitive = self._emoji_catalog.prune_sensitive_descriptions()
+            if pruned_sensitive > 0:
+                try:
+                    self._emoji_catalog.save_descriptions()
+                except Exception:
+                    logger.warning("センシティブ除外後の辞書保存に失敗しました", exc_info=True)
 
             targets = (
                 self._emoji_catalog.get_all_emojis(include_sensitive=True)
@@ -496,7 +512,7 @@ class MentionHandler:
             skipped = 0
             sensitive_skipped = 0
             failed = 0
-            pending: list[tuple[emoji_catalog_mod.CustomEmoji, str]] = []
+            candidates_to_prepare: list[emoji_catalog_mod.CustomEmoji] = []
 
             for emoji in targets:
                 if emoji.is_sensitive:
@@ -511,12 +527,28 @@ class MentionHandler:
                     failed += 1
                     continue
 
-                validated_url = await image_utils.validate_image_url(emoji.url)
-                if not validated_url:
+                candidates_to_prepare.append(emoji)
+
+            sem = asyncio.Semaphore(8)
+
+            async def _prepare_one(
+                emoji: emoji_catalog_mod.CustomEmoji,
+            ) -> tuple[emoji_catalog_mod.CustomEmoji, image_utils.PreparedEmojiImage | None]:
+                async with sem:
+                    return emoji, await image_utils.prepare_emoji_image(emoji.url)
+
+            prepared_pairs = await asyncio.gather(
+                *(_prepare_one(emoji) for emoji in candidates_to_prepare)
+            )
+            pending: list[tuple[emoji_catalog_mod.CustomEmoji, image_utils.PreparedEmojiImage]] = []
+            for emoji, prepared in prepared_pairs:
+                if prepared is None:
                     failed += 1
                     continue
-
-                pending.append((emoji, validated_url))
+                if scan_animated and not prepared.is_animated:
+                    skipped += 1
+                    continue
+                pending.append((emoji, prepared))
 
             batch_size = max(1, config.CUSTOM_EMOJI_SCAN_BATCH_SIZE)
             total = len(targets)
@@ -525,23 +557,24 @@ class MentionHandler:
             for start in range(0, len(pending), batch_size):
                 chunk = pending[start : start + batch_size]
                 batch_learned = 0
-                missing: list[tuple[emoji_catalog_mod.CustomEmoji, str]] = []
+                missing: list[tuple[emoji_catalog_mod.CustomEmoji, image_utils.PreparedEmojiImage]] = []
 
                 if len(chunk) > 1:
                     batch_items = [
                         {
                             "name": emoji.name,
-                            "url": validated_url,
+                            "url": prepared.image_url,
                             "category": emoji.category,
                             "aliases": emoji.aliases,
+                            "animation_note": prepared.animation_note,
                         }
-                        for emoji, validated_url in chunk
+                        for emoji, prepared in chunk
                     ]
                     batch_result = await openrouter.describe_custom_emojis_batch(batch_items)
                     if batch_result is None:
                         missing = list(chunk)
                     else:
-                        for emoji, validated_url in chunk:
+                        for emoji, prepared in chunk:
                             entry = batch_result.get(emoji.name)
                             if entry is not None:
                                 self._emoji_catalog.set_description(
@@ -553,17 +586,18 @@ class MentionHandler:
                                 learned += 1
                                 batch_learned += 1
                             else:
-                                missing.append((emoji, validated_url))
+                                missing.append((emoji, prepared))
                 else:
                     missing = list(chunk)
 
                 # バッチ失敗または結果漏れがあった絵文字だけ1枚ずつフォールバック
-                for emoji, validated_url in missing:
+                for emoji, prepared in missing:
                     entry = await openrouter.describe_custom_emoji_entry(
                         emoji.name,
-                        validated_url,
+                        prepared.image_url,
                         category=emoji.category,
                         aliases=emoji.aliases,
+                        animation_note=prepared.animation_note,
                     )
                     if entry is not None:
                         self._emoji_catalog.set_description(
@@ -1021,7 +1055,16 @@ class MentionHandler:
                 continue
             if len(body) > MAX_REPLY_CONTEXT_CHARS_PER_NOTE:
                 body = body[:MAX_REPLY_CONTEXT_CHARS_PER_NOTE] + "…"
-            lines.append(f"[{speaker}]: {body}")
+            line = f"[{speaker}]: {body}"
+            my_reaction = (anc.get("myReaction") or "").strip()
+            if my_reaction and my_reaction != "💭":
+                reaction_label = (
+                    self._emoji_catalog.format_reaction_for_context(my_reaction)
+                    if config.CUSTOM_EMOJI_ENABLE
+                    else my_reaction
+                )
+                line += f" [さんごのリアクション: {reaction_label}]"
+            lines.append(line)
 
         return "\n".join(lines), parent_images, parent_sensitive
 
@@ -1411,6 +1454,9 @@ class MentionHandler:
             cleaned_text = re.sub(r'\+LLM|@\w+(?:@[\w.]+)?', '', text).strip()
             user_name = self._store.get_display_name(user_id, user)
 
+            if config.CUSTOM_EMOJI_ENABLE and config.LLM_ENABLE:
+                await self._emoji_catalog.ensure_loaded()
+
             # リプライ先が bot 自身のノートのときだけ会話スレッドを継続する
             is_reply, parent_note = await self._resolve_reply_parent(note)
 
@@ -1458,38 +1504,66 @@ class MentionHandler:
             validated_image_urls = None
             using_emoji_images = False
             emoji_context = ""
+            emoji_history_note = ""
             reaction_emoji_palette = ""
 
             if image_urls and config.LLM_ENABLE:
                 validated_image_urls = await image_utils.validate_image_urls(image_urls)
 
             if config.CUSTOM_EMOJI_ENABLE and config.LLM_ENABLE:
-                await self._emoji_catalog.ensure_loaded()
                 reaction_emoji_palette = self._emoji_catalog.build_reaction_palette_text(
                     query_text=cleaned_text
                 )
 
-                # 直接添付画像も親ノート画像も無く、絵文字単体〜短文のときだけオンデマンド視覚認識
-                if not validated_image_urls:
-                    body_without_bot = self._strip_bot_mention(text)
-                    if emoji_catalog_mod.is_short_emoji_message(body_without_bot):
-                        tokens = emoji_catalog_mod.extract_custom_emoji_tokens(body_without_bot)
-                        raw_emoji_urls, emoji_meta = self._emoji_catalog.resolve_emoji_media(
-                            note, tokens
-                        )
-                        validated_emoji_urls: list[str] = []
+                body_without_bot = self._strip_bot_mention(text)
+                tokens = emoji_catalog_mod.extract_custom_emoji_tokens(body_without_bot)
+                if tokens:
+                    raw_emoji_urls, emoji_meta = self._emoji_catalog.resolve_emoji_media(
+                        note, tokens
+                    )
+                    emoji_history_note = self._emoji_catalog.build_emoji_history_note(emoji_meta)
+                    # 直接添付画像も親ノート画像も無く、絵文字単体〜短文のときだけオンデマンド視覚認識
+                    if not validated_image_urls and emoji_catalog_mod.is_short_emoji_message(
+                        body_without_bot
+                    ):
+                        prepared_emoji_images: list[image_utils.PreparedEmojiImage] = []
                         if raw_emoji_urls:
-                            validated_emoji_urls = await image_utils.validate_image_urls(
-                                raw_emoji_urls,
-                                max_count=config.CUSTOM_EMOJI_VISUAL_MAX_IMAGES,
+                            max_imgs = min(
+                                config.CUSTOM_EMOJI_VISUAL_MAX_IMAGES,
+                                image_utils.MAX_IMAGES_COUNT,
                             )
-                        if validated_emoji_urls:
-                            validated_image_urls = validated_emoji_urls
+                            target_urls = raw_emoji_urls[:max_imgs]
+                            raw_prepared = await asyncio.gather(
+                                *(image_utils.prepare_emoji_image(u) for u in target_urls)
+                            )
+                            img_meta_items = [m for m in emoji_meta if m.get("has_image")][:max_imgs]
+                            for item, prep in zip(img_meta_items, raw_prepared):
+                                if prep is None:
+                                    item["has_image"] = False
+                                    continue
+                                prepared_emoji_images.append(prep)
+                                if prep.animation_note:
+                                    item["animation_note"] = prep.animation_note
+                        if prepared_emoji_images:
+                            validated_image_urls = [p.image_url for p in prepared_emoji_images]
                             using_emoji_images = True
                         emoji_context = self._emoji_catalog.build_emoji_context(
                             emoji_meta,
-                            has_attached_images=bool(validated_emoji_urls),
+                            has_attached_images=bool(prepared_emoji_images),
+                            images_requested=True,
                         )
+                    else:
+                        described_meta = [
+                            item
+                            for item in emoji_meta
+                            if item.get("description") or item.get("is_sensitive")
+                        ]
+                        if described_meta:
+                            emoji_context = self._emoji_catalog.build_emoji_context(
+                                described_meta,
+                                has_attached_images=False,
+                                images_requested=False,
+                            )
 
             try:
                 result = await llm.run_llm(
@@ -1505,6 +1579,7 @@ class MentionHandler:
                     reply_context=reply_context,
                     user_intro_context=user_intro_context,
                     emoji_context=emoji_context,
+                    emoji_history_note=emoji_history_note,
                     reaction_emoji_palette=reaction_emoji_palette,
                     image_retry_on_error=using_emoji_images,
                     web_search_executor=web_search_executor,
@@ -1556,6 +1631,12 @@ class MentionHandler:
                 if (user_intro_context or result.get("used_web_search")) and reply_text:
                     reply_text = _sanitize_mentions(reply_text)
                 if reaction:
+                    reaction_label = (
+                        self._emoji_catalog.format_reaction_for_context(reaction)
+                        if config.CUSTOM_EMOJI_ENABLE
+                        else reaction
+                    )
+                    llm.record_last_reaction(user_id, reaction_label, audience)
                     try:
                         await asyncio.to_thread(self._msk.notes_reactions_create, note_id=note["id"], reaction=reaction)
                     except Exception:

@@ -32,6 +32,10 @@ ENV_DEFAULTS = {
     "LLM_API_KEY": "test-key",
     "LLM_MODEL": "test/model",
     "LLM_TIMEOUT": "1",
+    "CUSTOM_EMOJI_ENABLE": "",
+    "WEB_SEARCH_ENABLE": "",
+    "FF_USER_INTRO_ENABLE": "",
+    "TIMELINE_MONOLOGUE_ENABLE": "",
 }
 for key, value in ENV_DEFAULTS.items():
     os.environ.setdefault(key, value)

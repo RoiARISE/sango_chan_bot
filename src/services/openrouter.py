@@ -786,6 +786,7 @@ async def describe_custom_emoji_entry(
     *,
     category: str = "",
     aliases: tuple[str, ...] = (),
+    animation_note: str = "",
 ) -> dict | None:
     """カスタム絵文字1枚から構造化説明（description / tags / reaction_ready）を生成する。"""
     if not config.LLM_ENABLE or not image_url:
@@ -796,11 +797,15 @@ async def describe_custom_emoji_entry(
         hints.append(f"カテゴリ: {category}")
     if aliases:
         hints.append(f"参考別名: {', '.join(aliases[:5])}")
+    if animation_note:
+        hints.append(animation_note)
 
     prompt = (
         "添付されたカスタム絵文字の画像を分析し、以下のJSONオブジェクトのみを出力してください。\n"
         "絵文字名や別名と実際の絵柄が一致しない場合もあるため、必ず画像そのものの見た目を優先してください。\n"
-        '{"description": "見た目・表情・文字・使いどころの短い日本語1行説明（40文字以内）", '
+        "アニメーション絵文字の場合は左から右へ時間経過するコマ送り画像として添付されているため、"
+        "途中の動き・変化・豹変（変身や驚きオチ等）も含めて正確に説明してください。\n"
+        '{"description": "見た目・表情・文字・動き・使いどころの短い日本語1行説明（40文字以内）", '
         '"tags": ["用途や感情の短い日本語タグ（2〜4個）"], '
         '"reaction_ready": true または false（日常の返事リアクションに使いやすいなら true、極端な内輪ネタや使いどころが狭すぎるものは false）}\n'
         + " / ".join(hints)
@@ -868,10 +873,12 @@ async def describe_custom_emojis_batch(
         "以下に番号付きで並んだ複数のカスタム絵文字画像をそれぞれ分析し、"
         "絵文字名（コロンなし）をキーとする1つのJSONオブジェクトのみを出力してください。\n"
         "絵文字名や別名と実際の絵柄が一致しない場合もあるため、必ず画像そのものの見た目・表情・文字を優先してください。\n"
+        "アニメーション絵文字は左から右へ時間経過するコマ送り画像として添付されているため、"
+        "動き・変化・豹変（変身や驚きオチ等）も含めて正確に説明してください。\n"
         "出力フォーマット（マークダウン装飾や余計な文章は一切含めないこと）:\n"
         "{\n"
         '  "絵文字名": {\n'
-        '    "description": "見た目・表情・文字・使いどころの短い日本語1行説明（40文字以内）",\n'
+        '    "description": "見た目・表情・文字・動き・使いどころの短い日本語1行説明（40文字以内）",\n'
         '    "tags": ["用途や感情の短い日本語タグ（2〜4個）"],\n'
         '    "reaction_ready": true または false（日常の返事リアクションに使いやすいなら true、極端な内輪ネタや使いどころが狭すぎるものは false）\n'
         "  }\n"
@@ -889,6 +896,8 @@ async def describe_custom_emojis_batch(
             meta.append(f"カテゴリ: {item['category']}")
         if item.get("aliases"):
             meta.append(f"参考別名: {', '.join(list(item['aliases'])[:5])}")
+        if item.get("animation_note"):
+            meta.append(str(item["animation_note"]))
         content_parts.append({"type": "text", "text": " / ".join(meta)})
         content_parts.append({"type": "image_url", "image_url": {"url": url}})
 

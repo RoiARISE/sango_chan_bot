@@ -617,11 +617,56 @@ class EmojiCatalog:
 
         return image_urls, metadata
 
+    def prune_sensitive_descriptions(self) -> int:
+        """カタログ上で isSensitive になった絵文字の説明を辞書から削除し、削除件数を返す。"""
+        if not self._descriptions_loaded:
+            self.load_descriptions()
+        to_remove = [
+            name
+            for name in self._descriptions
+            if (emoji := self._emojis.get(name)) is not None and emoji.is_sensitive
+        ]
+        for name in to_remove:
+            del self._descriptions[name]
+        return len(to_remove)
+
+    def format_reaction_for_context(self, reaction: str) -> str:
+        """リアクション文字列に自鯖カスタム絵文字の説明（非センシティブ）があれば添えて返す。"""
+        cleaned = (reaction or "").strip()
+        if not cleaned:
+            return ""
+        local_match = _LOCAL_REACTION_RE.match(cleaned)
+        if not local_match:
+            return cleaned
+        name = local_match.group(1)
+        emoji = self._emojis.get(name)
+        if emoji is not None and emoji.is_sensitive:
+            return f"{cleaned}（センシティブ指定絵文字）"
+        entry = self.get_description_entry(name)
+        if entry is not None and entry.description:
+            return f"{cleaned}（{entry.description}）"
+        return cleaned
+
+    @staticmethod
+    def build_emoji_history_note(metadata: list[dict]) -> str:
+        """会話履歴テキストへ残すカスタム絵文字の簡潔な1行メモを組み立てる。"""
+        parts: list[str] = []
+        for item in metadata:
+            if item.get("is_sensitive"):
+                continue
+            desc = (item.get("description") or "").strip()
+            if desc:
+                parts.append(f"{item['token']}={desc}")
+        if not parts:
+            return ""
+        return f"[カスタム絵文字の参考説明: {' / '.join(parts)}]"
+
     @staticmethod
     def build_emoji_context(
         metadata: list[dict],
         *,
         has_attached_images: bool,
+        images_requested: bool = True,
     ) -> str:
         """受信したカスタム絵文字の補助コンテキストを組み立てる。"""
         if not metadata:
@@ -634,6 +679,8 @@ class EmojiCatalog:
                 "絵文字の名前と実際の絵柄・ニュアンスが一致しない場合があるため、"
                 "名前を鵜呑みにせず必ず添付された絵文字画像そのものの見た目・表情・文字を優先して解釈してください。"
             )
+        elif not images_requested:
+            lines.append("相手のメッセージに含まれるカスタム絵文字の参考情報です（画像は添付されていません）。")
         else:
             lines.append("相手のメッセージにカスタム絵文字が含まれています（画像は取得できませんでした）。")
 
@@ -641,10 +688,13 @@ class EmojiCatalog:
             parts = [item["token"]]
             if item.get("is_sensitive"):
                 parts.append("センシティブ指定のため画像は読み込んでいません")
-            elif item.get("description"):
-                parts.append(f"説明: {item['description']}")
-            elif item.get("aliases"):
-                parts.append(f"参考別名: {', '.join(item['aliases'][:5])}")
+            else:
+                if item.get("animation_note"):
+                    parts.append(item["animation_note"])
+                if item.get("description"):
+                    parts.append(f"説明: {item['description']}")
+                elif item.get("aliases"):
+                    parts.append(f"参考別名: {', '.join(item['aliases'][:5])}")
             lines.append("- " + " / ".join(parts))
 
         return "\n".join(lines)

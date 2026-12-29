@@ -791,3 +791,60 @@ async def test_autonomous_web_search_idle_on_casual_chat(store):
 
     assert result["reply"] == "おはよう！"
     assert not result.get("used_web_search")
+
+
+async def test_image_turn_stores_past_tense_marker_emoji_note_and_last_reaction(store):
+    chat = mock.AsyncMock(
+        side_effect=[
+            {"action": "reply", "reaction": ":polarbear:", "reply": "しろくまだね", "reason": "ok"},
+            {"action": "reply", "reaction": "👀", "reply": "3Dの白いシロクマだったよ", "reason": "ok"},
+            {"action": "reply", "reaction": "❤️", "reply": "こんにちは", "reason": "ok"},
+        ]
+    )
+
+    with mock.patch.object(llm.openrouter, "chat_with_history", chat):
+        await llm.run_llm(
+            "user-1",
+            "みー",
+            ":polarbear:",
+            is_reply=False,
+            store=store,
+            image_urls=["https://cdn.example/polarbear.png"],
+            audience=Audience("home"),
+            emoji_history_note="[カスタム絵文字の参考説明: :polarbear:=3D風の白いシロクマ]",
+        )
+        llm.record_last_reaction("user-1", ":polarbear:（3D風の白いシロクマ）", Audience("home"))
+
+        # 2ターン目（継続リプライ）
+        await llm.run_llm(
+            "user-1",
+            "みー",
+            "どんなのが見えてるの？",
+            is_reply=True,
+            store=store,
+            audience=Audience("home"),
+        )
+
+        # 3ターン目（新規メンションでリセットされる）
+        await llm.run_llm(
+            "user-1",
+            "みー",
+            "やあ",
+            is_reply=False,
+            store=store,
+            audience=Audience("home"),
+        )
+
+    # 1ターン目の LLM 送信本文には現在形の画像添付マーカーが入る
+    turn1_sent = chat.await_args_list[0].args[0][-1]["content"]
+    assert "[画像が添付されています]" in turn1_sent
+
+    # 2ターン目の履歴には過去形マーカー＋カスタム絵文字説明が残り、convo_context に直前リアクションが入る
+    turn2_messages = chat.await_args_list[1].args[0]
+    assert "過去ターンの画像自体は再送されません" in turn2_messages[0]["content"]
+    assert "[カスタム絵文字の参考説明: :polarbear:=3D風の白いシロクマ]" in turn2_messages[0]["content"]
+    assert "[画像が添付されています]" not in turn2_messages[0]["content"]
+    assert "直前の相手メッセージにあなたが付けたリアクションは :polarbear:（3D風の白いシロクマ）" in chat.await_args_list[1].kwargs["convo_context"]
+
+    # 新規メンションでは直前リアクションは引き継がない
+    assert "直前の相手メッセージにあなたが付けたリアクション" not in chat.await_args_list[2].kwargs["convo_context"]

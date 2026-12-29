@@ -15,6 +15,8 @@ user_memories: dict = {}
 user_memory_audiences: dict[str, list[Audience]] = {}
 # ユーザーごとの連続会話で何往復完了したかを記録する辞書
 user_turns: dict[str, int] = {}
+# ユーザーごとの直前ターンでさんごが付けたリアクション（ラベル, 聴衆）
+user_last_reactions: dict[str, tuple[str, Audience]] = {}
 # user_memories[user_id] のうちプロフィール/親密度分析へ回し終えた先頭件数
 user_analyzed_upto: dict[str, int] = {}
 # ユーザーごとのデバウンス待機タイマー
@@ -76,6 +78,21 @@ def _reset_history(user_id: str) -> None:
     user_memory_audiences[user_id] = []
     user_turns[user_id] = 0
     user_analyzed_upto[user_id] = 0
+    user_last_reactions.pop(user_id, None)
+
+
+def record_last_reaction(
+    user_id: str,
+    reaction_label: str,
+    audience: Audience | None = None,
+) -> None:
+    """継続スレッドの次ターンで参照できるよう、直前の自分のリアクションを記録する。"""
+    cleaned = (reaction_label or "").strip()
+    if not cleaned:
+        user_last_reactions.pop(user_id, None)
+        return
+    aud = audience if audience is not None else _UNKNOWN_AUDIENCE
+    user_last_reactions[user_id] = (cleaned, aud)
 
 
 def _truncate_history(user_id: str) -> None:
@@ -271,6 +288,7 @@ def clear_runtime_state() -> None:
     user_memories.clear()
     user_memory_audiences.clear()
     user_turns.clear()
+    user_last_reactions.clear()
     user_analyzed_upto.clear()
     user_profile_timers.clear()
     _pending_profile_targets.clear()
@@ -293,6 +311,7 @@ async def run_llm(
     user_intro_context: str = "",
     web_search_context: str = "",
     emoji_context: str = "",
+    emoji_history_note: str = "",
     reaction_emoji_palette: str = "",
     image_retry_on_error: bool = False,
     web_search_executor: Callable[[str, str | None, str], Awaitable[tuple[str, bool]]] | None = None,
@@ -329,11 +348,22 @@ async def run_llm(
         if not display_text and image_urls:
             display_text = "（画像が送信されました）"
 
-        prompt_with_name = f"[{user_name}さんからのメッセージ]\n{display_text}"
+        base_prompt = f"[{user_name}さんからのメッセージ]\n{display_text}"
+        current_prompt = base_prompt
+        stored_prompt = base_prompt
         if image_urls:
-            prompt_with_name += "\n[画像が添付されています]"
-            if has_sensitive_image:
-                prompt_with_name += " (注: センシティブ指定されている画像です)"
+            sensitive_suffix = (
+                " (注: センシティブ指定されている画像です)"
+                if has_sensitive_image
+                else ""
+            )
+            current_prompt += f"\n[画像が添付されています]{sensitive_suffix}"
+            stored_prompt += (
+                "\n[このターンに画像が添付されていました（過去ターンの画像自体は再送されません）]"
+                f"{sensitive_suffix}"
+            )
+        if emoji_history_note:
+            stored_prompt += f"\n{emoji_history_note}"
 
         # 今回の聴衆にも見えていた履歴だけを使う
         visible_history = _visible_history(user_id, current_audience)
@@ -357,10 +387,10 @@ async def run_llm(
         # 履歴にはテキスト情報のみを保存（トークン肥大化と分析エラーを防ぐ）
         _append_turn(
             user_id,
-            {"role": "user", "content": prompt_with_name},
+            {"role": "user", "content": stored_prompt},
             current_audience,
         )
-        messages_for_llm = visible_history + [user_memories[user_id][-1]]
+        messages_for_llm = visible_history + [{"role": "user", "content": current_prompt}]
 
         # ユーザープロフィールと親密度をストアから取得
         user_profile = ""
@@ -377,8 +407,14 @@ async def run_llm(
                 "あなたはまだ一度も返事をしていません。挨拶や短い言葉であっても、"
                 "まずはリアクションだけで終わらせず言葉で返信（reply）してください。"
             )
-        elif current_turn >= 4:
-            convo_context += " 話題が一区切りついている場合は、無理に会話を続けず react（リアクションのみで終了）を選択してフェードアウトしてください。"
+        else:
+            last_reaction_entry = user_last_reactions.get(user_id)
+            if last_reaction_entry is not None:
+                last_label, last_aud = last_reaction_entry
+                if last_label and last_aud.covers(current_audience):
+                    convo_context += f" 直前の相手メッセージにあなたが付けたリアクションは {last_label} です。"
+            if current_turn >= 4:
+                convo_context += " 話題が一区切りついている場合は、無理に会話を続けず react（リアクションのみで終了）を選択してフェードアウトしてください。"
 
         try:
             search_history_blocks: list[str] = []

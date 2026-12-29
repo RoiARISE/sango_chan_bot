@@ -1694,8 +1694,8 @@ async def test_custom_emoji_short_message_passes_image_and_sanitizes_reaction(
     handler = mention.MentionHandler(
         msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
     )
-    validate = mock.AsyncMock(
-        return_value=["https://cdn.example/blob_03.webp", "https://remote.example/wave.png"]
+    prepare = mock.AsyncMock(
+        side_effect=lambda u: mention.image_utils.PreparedEmojiImage(image_url=u, is_animated=False)
     )
     run_llm = mock.AsyncMock(
         side_effect=[
@@ -1704,7 +1704,7 @@ async def test_custom_emoji_short_message_passes_image_and_sanitizes_reaction(
         ]
     )
 
-    with mock.patch.object(mention.image_utils, "validate_image_urls", validate), \
+    with mock.patch.object(mention.image_utils, "prepare_emoji_image", prepare), \
          mock.patch.object(mention.llm, "run_llm", run_llm):
         # 1) ローカル＋リモートカスタム絵文字単体 → 画像2枚＋実在カスタム絵文字リアクション
         await handler._handle_llm(
@@ -1732,11 +1732,13 @@ async def test_custom_emoji_short_message_passes_image_and_sanitizes_reaction(
     assert "画像そのものの見た目・表情・文字を優先" in first_kwargs["emoji_context"]
     assert "- :blob_03: — 布団にくるまる猫" in first_kwargs["reaction_emoji_palette"]
 
-    # 2通目は50文字超の長文なので絵文字画像認識を発動しない
+    # 2通目は50文字超の長文なので絵文字画像認識を発動しないが、学習済み辞書説明はテキスト補助として渡す
     second_kwargs = run_llm.await_args_list[1].kwargs
     assert second_kwargs["image_urls"] is None
     assert second_kwargs["image_retry_on_error"] is False
-    assert second_kwargs["emoji_context"] == ""
+    assert "画像は添付されていません" in second_kwargs["emoji_context"]
+    assert "布団にくるまる猫" in second_kwargs["emoji_context"]
+    assert ":blob_03:=布団にくるまる猫" in second_kwargs["emoji_history_note"]
 
     reactions = [
         params["reaction"]
@@ -1776,7 +1778,10 @@ async def test_emoji_admin_commands_gate_and_scan_flow(msk, store, tmp_path, mon
     entry_mock = mock.AsyncMock(
         return_value={"description": "サムズアップする手（了解の時）", "tags": ["了解"], "reaction_ready": True}
     )
-    with mock.patch.object(mention.image_utils, "validate_image_url", mock.AsyncMock(side_effect=lambda u: u)), \
+    prepare_static = mock.AsyncMock(
+        side_effect=lambda u: mention.image_utils.PreparedEmojiImage(image_url=u, is_animated=False)
+    )
+    with mock.patch.object(mention.image_utils, "prepare_emoji_image", prepare_static), \
          mock.patch.object(mention.openrouter, "describe_custom_emoji_entry", entry_mock), \
          mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
         await handler.handle(fakes.note(nid="c3", user_id="admin-id", text="@sango 絵文字スキャン"))
@@ -1795,7 +1800,7 @@ async def test_emoji_admin_commands_gate_and_scan_flow(msk, store, tmp_path, mon
             "good_01": {"description": "再生成2", "tags": ["了解"], "reaction_ready": True},
         }
     )
-    with mock.patch.object(mention.image_utils, "validate_image_url", mock.AsyncMock(side_effect=lambda u: u)), \
+    with mock.patch.object(mention.image_utils, "prepare_emoji_image", prepare_static), \
          mock.patch.object(mention.openrouter, "describe_custom_emojis_batch", force_batch_mock), \
          mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
         await handler.handle(fakes.note(nid="c4", user_id="admin-id", text="@sango 絵文字スキャン 強制"))
@@ -1849,7 +1854,10 @@ async def test_emoji_scan_all_batches_saves_incrementally_and_falls_back_on_erro
     save_spy = mock.Mock(wraps=catalog.save_descriptions)
     catalog.save_descriptions = save_spy
 
-    with mock.patch.object(mention.image_utils, "validate_image_url", mock.AsyncMock(side_effect=lambda u: u)), \
+    prepare_static = mock.AsyncMock(
+        side_effect=lambda u: mention.image_utils.PreparedEmojiImage(image_url=u, is_animated=False)
+    )
+    with mock.patch.object(mention.image_utils, "prepare_emoji_image", prepare_static), \
          mock.patch.object(mention.openrouter, "describe_custom_emojis_batch", batch_mock), \
          mock.patch.object(mention.openrouter, "describe_custom_emoji_entry", entry_mock), \
          mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
@@ -1886,20 +1894,187 @@ async def test_emoji_scan_all_skips_sensitive_emojis_without_sending_to_llm(
     handler = mention.MentionHandler(
         msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
     )
-    validate_mock = mock.AsyncMock(side_effect=lambda u: u)
+    prepare_mock = mock.AsyncMock(
+        side_effect=lambda u: mention.image_utils.PreparedEmojiImage(image_url=u, is_animated=False)
+    )
     entry_mock = mock.AsyncMock(
         return_value={"description": "安全な絵文字", "tags": ["嬉しい"], "reaction_ready": True}
     )
 
-    with mock.patch.object(mention.image_utils, "validate_image_url", validate_mock), \
+    with mock.patch.object(mention.image_utils, "prepare_emoji_image", prepare_mock), \
          mock.patch.object(mention.openrouter, "describe_custom_emoji_entry", entry_mock), \
          mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
         await handler.handle(fakes.note(nid="sens-1", user_id="admin-id", text="@sango 絵文字スキャン 全件 強制"))
 
     # センシティブ絵文字は画像URL検証にもLLMにも渡されない
-    validate_mock.assert_awaited_once_with("https://cdn.example/safe_1.png")
+    prepare_mock.assert_awaited_once_with("https://cdn.example/safe_1.png")
     entry_mock.assert_awaited_once()
     assert entry_mock.await_args.args[0] == "safe_1"
     assert catalog.get_description("safe_1") == "安全な絵文字"
     assert catalog.get_description("nsfw_1") == ""
     assert "新規学習: 1件 / 既存スキップ: 0件 / センシティブ除外: 1件 / 失敗・非対応: 0件" in msk.created_notes()[-1]["text"]
+
+
+async def test_reply_context_includes_my_reaction_with_emoji_description(
+    msk, store, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+    catalog = _make_emoji_catalog(tmp_path)
+
+    msk.parent_note = {
+        "id": "p1",
+        "text": "んーそっかぁ",
+        "visibility": "home",
+        "userId": "user-1",
+        "user": {"id": "user-1", "username": "alice", "name": "アリス"},
+        "myReaction": ":blob_03:",
+    }
+
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "猫の絵文字をつけたよ", "reason": "ok"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(
+            fakes.note(
+                nid="c1",
+                user_id="user-1",
+                text="@sango なんでその絵文字を選んだ？",
+                replyId="p1",
+                visibility="home",
+            )
+        )
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 1)
+
+    reply_ctx = run_llm.await_args.kwargs["reply_context"]
+    assert "[さんごのリアクション: :blob_03:（布団にくるまる猫）]" in reply_ctx
+
+
+async def test_emoji_sync_prunes_newly_sensitive_descriptions(msk, store, tmp_path, monkeypatch):
+    from src.services.emoji_catalog import CustomEmoji, EmojiCatalog
+
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+    catalog = EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(tmp_path / "emoji_descriptions.json"),
+    )
+    catalog.set_description("safe_1", "安全", tags=["安全"], reaction_ready=True)
+    catalog.set_description("turned_nsfw", "以前は安全だった", tags=["ネタ"], reaction_ready=True)
+    catalog.save_descriptions()
+
+    async def fake_refresh():
+        catalog._emojis = {
+            "safe_1": CustomEmoji("safe_1", "", (), "https://cdn.example/safe_1.png", is_sensitive=False),
+            "turned_nsfw": CustomEmoji("turned_nsfw", "", (), "https://cdn.example/nsfw.png", is_sensitive=True),
+        }
+        return True
+
+    catalog.refresh = mock.AsyncMock(side_effect=fake_refresh)
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+
+    await handler.handle(fakes.note(nid="sync-1", user_id="admin-id", text="@sango 絵文字同期"))
+
+    assert catalog.get_description("turned_nsfw") == ""
+    assert catalog.get_description("safe_1") == "安全"
+    assert "センシティブ辞書削除: 1件" in msk.created_notes()[-1]["text"]
+
+
+async def test_emoji_scan_animated_only_overwrites_animated_with_contact_sheet(
+    msk, store, tmp_path, monkeypatch
+):
+    from src.services.emoji_catalog import CustomEmoji, EmojiCatalog
+    from src.services.image_utils import PreparedEmojiImage
+
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+
+    catalog = EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(tmp_path / "emoji_descriptions.json"),
+    )
+    catalog._emojis = {
+        "static_cat": CustomEmoji("static_cat", "", (), "https://cdn.example/static.png"),
+        "ablob_mimic": CustomEmoji("ablob_mimic", "", (), "https://cdn.example/mimic.gif"),
+    }
+    catalog.set_description("static_cat", "静止画の猫", tags=["猫"], reaction_ready=True)
+    catalog.set_description("ablob_mimic", "旧: ちょこんと座る猫", tags=["猫"], reaction_ready=True)
+    catalog.save_descriptions()
+    catalog.refresh = mock.AsyncMock(return_value=True)
+
+    async def fake_prepare(url: str):
+        if "mimic" in url:
+            return PreparedEmojiImage(
+                image_url="data:image/png;base64,AAA",
+                is_animated=True,
+                frame_count=27,
+                total_duration_ms=3780,
+                sampled_frames=4,
+                animation_note="アニメーション絵文字の4コマ展開（左→右に時間経過、全27フレーム・1ループ約3.8秒）",
+            )
+        return PreparedEmojiImage(image_url=url, is_animated=False)
+
+    entry_mock = mock.AsyncMock(
+        return_value={
+            "description": "猫から牙をむくミミックに豹変するアニメ",
+            "tags": ["ネタ", "驚き", "ミミック"],
+            "reaction_ready": False,
+        }
+    )
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+
+    with mock.patch.object(mention.image_utils, "prepare_emoji_image", mock.AsyncMock(side_effect=fake_prepare)), \
+         mock.patch.object(mention.openrouter, "describe_custom_emoji_entry", entry_mock), \
+         mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
+        await handler.handle(fakes.note(nid="anim-1", user_id="admin-id", text="@sango 絵文字スキャン アニメ"))
+
+    # 静止画はスキップされ、アニメ絵文字だけコマ送り画像＋注釈付きで上書きされる
+    entry_mock.assert_awaited_once()
+    assert entry_mock.await_args.args == ("ablob_mimic", "data:image/png;base64,AAA")
+    assert "4コマ展開" in entry_mock.await_args.kwargs["animation_note"]
+    assert catalog.get_description("static_cat") == "静止画の猫"
+    assert catalog.get_description("ablob_mimic") == "猫から牙をむくミミックに豹変するアニメ"
+    assert "新規学習: 1件 / 既存スキップ: 1件 / 失敗・非対応: 0件" in msk.created_notes()[-1]["text"]
+
+
+async def test_short_animated_emoji_mention_attaches_contact_sheet_and_animation_note(
+    msk, store, tmp_path, monkeypatch
+):
+    from src.services.image_utils import PreparedEmojiImage
+
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+    catalog = _make_emoji_catalog(tmp_path)
+
+    prepared = PreparedEmojiImage(
+        image_url="data:image/png;base64,FASTBEAR",
+        is_animated=True,
+        frame_count=12,
+        total_duration_ms=240,
+        sampled_frames=4,
+        animation_note="アニメーション絵文字の4コマ展開（左→右に時間経過、全12フレーム・1ループ約0.24秒・高速ループ）",
+    )
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": ":blob_03:", "reply": "すごく速く動いてるね", "reason": "ok"}
+    )
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+
+    with mock.patch.object(mention.image_utils, "prepare_emoji_image", mock.AsyncMock(return_value=prepared)), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(
+            fakes.note(nid="anim-m1", user_id="user-1", text="@sango :blob_03: 動いてる？")
+        )
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 1)
+
+    kwargs = run_llm.await_args.kwargs
+    assert kwargs["image_urls"] == ["data:image/png;base64,FASTBEAR"]
+    assert "高速ループ" in kwargs["emoji_context"]
