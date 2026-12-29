@@ -500,3 +500,30 @@ async def test_chat_with_history_autonomous_search_action_and_guardrails(monkeyp
     final_sys_msg = FakeClient.instances[0].request["json"]["messages"][0]["content"]
     assert "これ以上の追加検索はできません" in final_sys_msg
     assert '必ず action は "reply"' in final_sys_msg
+
+
+async def test_reasoning_effort_is_sent_only_when_configured(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    payload = '{"action": "reply", "reaction": "❤️", "reply": "やあ", "reason": "ok"}'
+
+    # 未設定（空）のときは reasoning_effort キーを送らない
+    monkeypatch.setattr(openrouter.config, "LLM_REASONING_EFFORT", "")
+    with install_client(response=FakeResponse(body=choice(payload))):
+        await openrouter.chat_with_history([{"role": "user", "content": "やあ"}])
+    assert "reasoning_effort" not in FakeClient.instances[0].request["json"]
+
+    # 設定時は chat / analyze / monologue すべてに reasoning_effort を載せる
+    monkeypatch.setattr(openrouter.config, "LLM_REASONING_EFFORT", "low")
+    with install_client(response=FakeResponse(body=choice(payload))):
+        await openrouter.chat_with_history([{"role": "user", "content": "やあ"}])
+    assert FakeClient.instances[0].request["json"]["reasoning_effort"] == "low"
+
+    analyze_payload = '{"description": "元気", "intimacy_change": 0}'
+    with install_client(response=FakeResponse(body=choice(analyze_payload))):
+        await openrouter.analyze_user_interaction([], "", 0, "みー")
+    assert FakeClient.instances[0].request["json"]["reasoning_effort"] == "low"
+
+    monologue_payload = '{"should_post": false, "text": "", "reason": "quiet"}'
+    with install_client(response=FakeResponse(body=choice(monologue_payload))):
+        await openrouter.generate_timeline_monologue(["ねむい"])
+    assert FakeClient.instances[0].request["json"]["reasoning_effort"] == "low"

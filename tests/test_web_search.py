@@ -159,7 +159,7 @@ async def test_search_web_returns_none_on_errors_without_leaking_api_key(
 
 
 def test_format_search_context_omits_urls_sanitizes_mentions_and_truncates():
-    long_content = "あ" * 350
+    long_content = "あ" * 260
     results = [
         web_search.SearchResult(
             title="記事 @author",
@@ -179,6 +179,7 @@ def test_format_search_context_omits_urls_sanitizes_mentions_and_truncates():
     assert "@\u200bsomeone" in formatted
     assert "https://secret-url.example/path" not in formatted
     assert "…" in formatted
+    assert web_search.config.WEB_SEARCH_MAX_RESULTS == 3
 
 
 def test_format_search_context_handles_empty_results():

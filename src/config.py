@@ -32,6 +32,7 @@ LLM_ENABLE = os.getenv('LLM_ENABLE')
 LLM_ENDPOINT = os.getenv('LLM_ENDPOINT')
 LLM_API_KEY = os.getenv('LLM_API_KEY')
 LLM_MODEL = os.getenv('LLM_MODEL')
+LLM_REASONING_EFFORT = (os.getenv('LLM_REASONING_EFFORT') or '').strip().lower()
 try:
     LLM_TIMEOUT = float(os.getenv('LLM_TIMEOUT', '60.0'))
 except ValueError:
@@ -58,7 +59,7 @@ try:
     WEB_SEARCH_TIMEOUT = float(os.getenv('WEB_SEARCH_TIMEOUT', '15.0'))
 except ValueError:
     WEB_SEARCH_TIMEOUT = 15.0
-WEB_SEARCH_MAX_RESULTS = 5
+WEB_SEARCH_MAX_RESULTS = 3
 WEB_SEARCH_USER_COOLDOWN_SECONDS = 60.0
 WEB_SEARCH_DAILY_LIMIT = 50
 WEB_SEARCH_MAX_STEPS = 3
