@@ -233,9 +233,9 @@ class MentionHandler:
             await asyncio.sleep(1)
             await self._send_reply(note, text="チョココーヒー よりもあ・な・た♪")
             await asyncio.sleep(10)
-            await asyncio.to_thread(
-                self._msk.notes_create,
-                text="さっきのなに……？"
+            await self._note_poster.standalone(
+                "さっきのなに……？",
+                truncate=False,
             )
         elif re.search(r"(\d+)d(\d+)", text.lower()):
             await self._handle_dice(note)
@@ -449,30 +449,27 @@ class MentionHandler:
         vis, _ = utils.reply_audience(note)
 
         if user_id != self._admin_id:
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="この機能は使える人が限られてるんだ。ゴメンね",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
 
-        await asyncio.to_thread(
-            self._msk.notes_create,
+        await self._note_poster.reply(
+            note,
             text="了解。じゃあ計測してくるね",
-            reply_id=note["id"],
-            **self._reply_audience_kwargs(note)
+            **self._legacy_reply_overrides(note),
         )
         try:
             speedtest_task = asyncio.create_task(
                 asyncio.wait_for(speedtest.run_speedtest(), timeout=60)
             )
             await asyncio.sleep(10)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="計測中だよ、いまは話しかけないでね……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             speed_result = await speedtest_task
 
@@ -487,27 +484,24 @@ class MentionHandler:
                     **self._reply_audience_kwargs(note)
                 )
             else:
-                await asyncio.to_thread(
-                    self._msk.notes_create,
+                await self._note_poster.reply(
+                    note,
                     text=speed_result,
-                    reply_id=note["id"],
-                    **self._reply_audience_kwargs(note)
+                    **self._legacy_reply_overrides(note),
                 )
         except asyncio.TimeoutError:
             logger.error("Speedtest エラー: タイムアウト")
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="ごめん、計測が1分経っても終わらないみたい……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
         except Exception:
             logger.error("Speedtest エラー", exc_info=True)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="何かがおかしいかも……、もう一度やってみて？",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
 
     def _active_todo_count(self, user_id: str | None = None) -> int:
@@ -578,11 +572,10 @@ class MentionHandler:
 
                 logger.debug("Todoリマインダー実行 (vis: %s): %s", vis, note_id)
                 try:
-                    result = await asyncio.to_thread(
-                        self._msk.notes_create,
+                    result = await self._note_poster.reply(
+                        note,
                         text=text_to_send,
-                        reply_id=note_id,
-                        **self._reply_audience_kwargs(note)
+                        **self._legacy_reply_overrides(note),
                     )
 
                     # リマインダーのノートIDを追跡（「やった」返信の検知用）
