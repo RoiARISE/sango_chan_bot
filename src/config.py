@@ -10,6 +10,13 @@ def get_env_variable(name: str) -> str:
     return value
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
 env_path = os.path.join(os.path.dirname(__file__), '..', '.env')
 load_dotenv(dotenv_path=env_path)
 
@@ -37,6 +44,15 @@ MAX_NICKNAME_LENGTH = 10
 # 同時に保持できるTodoリマインダー。1人あたりと全体の両方で制限する。
 MAX_ACTIVE_TODOS_PER_USER = 5
 MAX_ACTIVE_TODOS = 100
+
+# タイムライン話題言及（独り言）機能（未設定時は無効）
+TIMELINE_MONOLOGUE_ENABLE = _env_flag('TIMELINE_MONOLOGUE_ENABLE', default=False)
+TIMELINE_MONOLOGUE_BUFFER_SIZE = 20
+TIMELINE_MONOLOGUE_WINDOW_SECONDS = 7200.0
+TIMELINE_MONOLOGUE_MIN_NOTES = 5
+TIMELINE_MONOLOGUE_MIN_AUTHORS = 2
+TIMELINE_MONOLOGUE_POST_COOLDOWN_SECONDS = 10800.0
+TIMELINE_MONOLOGUE_EVAL_COOLDOWN_SECONDS = 1800.0
 
 # --- ファイルパス ---
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
