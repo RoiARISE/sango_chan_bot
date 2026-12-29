@@ -688,10 +688,13 @@ class EmojiCatalog:
             parts = [item["token"]]
             if item.get("is_sensitive"):
                 parts.append("センシティブ指定のため画像は読み込んでいません")
-            elif item.get("description"):
-                parts.append(f"説明: {item['description']}")
-            elif item.get("aliases"):
-                parts.append(f"参考別名: {', '.join(item['aliases'][:5])}")
+            else:
+                if item.get("animation_note"):
+                    parts.append(item["animation_note"])
+                if item.get("description"):
+                    parts.append(f"説明: {item['description']}")
+                elif item.get("aliases"):
+                    parts.append(f"参考別名: {', '.join(item['aliases'][:5])}")
             lines.append("- " + " / ".join(parts))
 
         return "\n".join(lines)
