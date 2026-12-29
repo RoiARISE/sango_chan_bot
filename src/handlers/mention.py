@@ -163,6 +163,15 @@ class MentionHandler:
     async def _send_reply(self, note: dict, text: str, **kwargs) -> dict:
         return await self._note_poster.reply(note, text, **kwargs)
 
+    @staticmethod
+    def _legacy_reply_overrides(note: dict) -> dict:
+        """移行前の直接呼び出しの引数（CWなし・切り詰めなし・specified宛先なし）を保つ一時上書き。"""
+        visibility, forced = utils.reply_audience(note)
+        overrides = {"cw": None, "truncate": False}
+        if visibility == "specified" and forced is None:
+            overrides["visible_user_ids"] = None
+        return overrides
+
 
     async def handle(self, note: dict) -> None:
         """メンションを受け取ったときの処理"""
@@ -245,30 +254,27 @@ class MentionHandler:
             relation = cast(dict, relation)
         except Exception:
             logger.error("Error fetching user relation", exc_info=True)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="ごめんね、今ちょっと調子が悪いみたい……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
 
         if not relation.get("isFollowed"):
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="……だれ？",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
 
         if relation.get("isFollowing"):
             name = self._store.get_display_name(user_id, user)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text=f"{name}さん、もうフォローしてるよー",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
 
@@ -279,20 +285,18 @@ class MentionHandler:
 
             name = self._store.get_display_name(user_id, user)
             mention = create_mention_string(user)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text=f"{mention} フォローバックしたよ、{name}さん。これからよろしくね",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             logger.info("%s さんをフォローしました", name)
         except Exception:
             logger.error("フォロー作成エラー", exc_info=True)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="フォローしようとしたけど、うまくいかなかったみたい……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_unfollow_request(self, note: dict) -> None:
@@ -303,21 +307,19 @@ class MentionHandler:
             relation = cast(dict, relation)
         except Exception:
             logger.error("Error fetching user relation", exc_info=True)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="ごめんね、今ちょっと調子が悪いみたい……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
 
         if relation.get("isFollowing"):
             mention = create_mention_string(user)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text=f"{mention} さよなら、になっちゃうのかな……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             await asyncio.sleep(10)
             try:
@@ -327,19 +329,17 @@ class MentionHandler:
                 logger.info("%s さんの情報をデータベースから削除しました", user.get("username"))
             except Exception:
                 logger.error("フォロー解除またはデータ削除エラー", exc_info=True)
-                await asyncio.to_thread(
-                    self._msk.notes_create,
+                await self._note_poster.reply(
+                    note,
                     text="フォロー解除しようとしたけど、うまくいかなかったみたい……",
-                    reply_id=note["id"],
-                    **self._reply_audience_kwargs(note)
+                    **self._legacy_reply_overrides(note),
                 )
         else:
             mention = create_mention_string(user)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text=f"{mention} もともとフォローしてないよー",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_cleanup_command(self, note: dict) -> None:
