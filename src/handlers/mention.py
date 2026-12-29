@@ -1117,32 +1117,89 @@ class MentionHandler:
 
         return None, False
 
-    async def _resolve_web_search_context(self, note: dict) -> tuple[str, str | None]:
-        """Web 検索リクエストを検知・レート制限チェック・実行し、(context, direct_reply) を返す。"""
+    async def _prepare_web_search(
+        self, note: dict
+    ) -> tuple[
+        Callable[[str, str | None, str], Awaitable[tuple[str, bool]]] | None,
+        Callable[[], Awaitable[None]] | None,
+        str,
+        str | None,
+    ]:
+        """自律 Web 検索用のコールバック・後処理・明示トリガーヒント・即返信文言を準備する。"""
         if not config.WEB_SEARCH_ENABLE or not config.TAVILY_API_KEY or not config.LLM_ENABLE:
-            return "", None
+            return None, None, "", None
 
         query, is_command = self._extract_web_search_query(note.get("text") or "")
-        if query is None:
-            return "", None
-
-        if is_command and not query:
-            return "", _WEB_SEARCH_EMPTY_QUERY_REPLY
+        if is_command and query == "":
+            return None, None, "", _WEB_SEARCH_EMPTY_QUERY_REPLY
 
         user_id = note["user"]["id"]
         is_admin = bool(self._admin_id and user_id == self._admin_id)
-        blocked = await self._web_search_limiter.check(user_id, is_admin=is_admin)
-        if blocked == "cooldown":
-            return "", _WEB_SEARCH_COOLDOWN_REPLY
-        if blocked == "daily_limit":
-            return "", _WEB_SEARCH_DAILY_LIMIT_REPLY
 
-        results = await web_search.search_web(query)
-        if results is None:
-            return "", _WEB_SEARCH_ERROR_REPLY
+        # 明示的な検索依頼時にすでに制限中なら、LLM を呼ばず即座に案内する
+        if query is not None:
+            if await self._web_search_limiter.check_cooldown(user_id, is_admin=is_admin):
+                return None, None, "", _WEB_SEARCH_COOLDOWN_REPLY
+            if await self._web_search_limiter.check_daily_limit(is_admin=is_admin):
+                return None, None, "", _WEB_SEARCH_DAILY_LIMIT_REPLY
 
-        await self._web_search_limiter.record_success(user_id, is_admin=is_admin)
-        return web_search.format_search_context(query, results), None
+        request_succeeded = False
+        checked_request_cooldown = False
+
+        async def _execute_search(
+            search_query: str,
+            time_range: str | None,
+            topic: str,
+        ) -> tuple[str, bool]:
+            nonlocal request_succeeded, checked_request_cooldown
+
+            if not checked_request_cooldown:
+                checked_request_cooldown = True
+                if await self._web_search_limiter.check_cooldown(user_id, is_admin=is_admin):
+                    return (
+                        "レート制限（ユーザー別クールダウン）のため検索を実行できませんでした。"
+                        "さっき調べたばかりなので少し時間をおいてほしい旨をさんごらしく伝えてください。",
+                        False,
+                    )
+
+            if await self._web_search_limiter.check_daily_limit(is_admin=is_admin):
+                return (
+                    "本日の全体検索上限に達したため、これ以上検索を実行できません。"
+                    "ここまでの情報だけで答えるか、また明日にしてほしい旨をさんごらしく伝えてください。",
+                    False,
+                )
+
+            results = await web_search.search_web(
+                search_query,
+                time_range=time_range,
+                topic=topic,
+            )
+            if results is None:
+                return (
+                    "外部検索APIとの通信に失敗しました。"
+                    "無理に推測せず、今うまく調べられなかった旨をさんごらしく伝えてください。",
+                    False,
+                )
+
+            request_succeeded = True
+            await self._web_search_limiter.record_api_call(is_admin=is_admin)
+            return (
+                web_search.format_search_context(
+                    search_query,
+                    results,
+                    time_range=time_range,
+                    topic=topic,
+                ),
+                True,
+            )
+
+        async def _finalize_search() -> None:
+            if request_succeeded:
+                await self._web_search_limiter.record_user_cooldown(
+                    user_id, is_admin=is_admin
+                )
+
+        return _execute_search, _finalize_search, (query or ""), None
 
     async def _handle_intent(
         self,
@@ -1216,13 +1273,20 @@ class MentionHandler:
                     image_urls = parent_images
                     has_sensitive = parent_sensitive
 
-            # FF内ユーザー紹介・Web検索の単発参考コンテキストを解決（既存インテント時は無効）
+            # FF内ユーザー紹介・自律Web検索の準備（既存インテント時は無効）
             user_intro_context = ""
-            web_search_context = ""
+            web_search_executor = None
+            web_search_finalize = None
+            web_search_hint = ""
             if not intent_hint:
                 user_intro_context = await self._resolve_user_intro_context(note)
                 if not user_intro_context:
-                    web_search_context, search_direct_reply = await self._resolve_web_search_context(note)
+                    (
+                        web_search_executor,
+                        web_search_finalize,
+                        web_search_hint,
+                        search_direct_reply,
+                    ) = await self._prepare_web_search(note)
                     if search_direct_reply is not None:
                         try:
                             await asyncio.to_thread(self._msk.notes_reactions_delete, note_id=note["id"])
@@ -1236,20 +1300,25 @@ class MentionHandler:
             if image_urls and config.LLM_ENABLE:
                 validated_image_urls = await image_utils.validate_image_urls(image_urls)
 
-            result = await llm.run_llm(
-                user_id=user_id,
-                user_name=user_name,
-                text=cleaned_text,
-                is_reply=is_reply,
-                store=self._store,
-                image_urls=validated_image_urls,
-                has_sensitive_image=has_sensitive,
-                intent_hint=intent_hint or "",
-                audience=audience,
-                reply_context=reply_context,
-                user_intro_context=user_intro_context,
-                web_search_context=web_search_context,
-            )
+            try:
+                result = await llm.run_llm(
+                    user_id=user_id,
+                    user_name=user_name,
+                    text=cleaned_text,
+                    is_reply=is_reply,
+                    store=self._store,
+                    image_urls=validated_image_urls,
+                    has_sensitive_image=has_sensitive,
+                    intent_hint=intent_hint or "",
+                    audience=audience,
+                    reply_context=reply_context,
+                    user_intro_context=user_intro_context,
+                    web_search_executor=web_search_executor,
+                    web_search_hint=web_search_hint,
+                )
+            finally:
+                if web_search_finalize is not None:
+                    await web_search_finalize()
 
             action = result.get("action", "reply")
             reaction = result.get("reaction") or "❤️"
@@ -1288,7 +1357,7 @@ class MentionHandler:
 
             else:
                 # 通常返信 (action == "reply")
-                if (user_intro_context or web_search_context) and reply_text:
+                if (user_intro_context or result.get("used_web_search")) and reply_text:
                     reply_text = _sanitize_mentions(reply_text)
                 if reaction:
                     try:

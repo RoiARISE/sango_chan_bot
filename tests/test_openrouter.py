@@ -458,3 +458,45 @@ async def test_chat_with_history_includes_web_search_context_with_safety_rules(m
 
     plain_system_msg = FakeClient.instances[0].request["json"]["messages"][0]["content"]
     assert "# 外部 Web 検索で取得した参考情報" not in plain_system_msg
+
+
+async def test_chat_with_history_autonomous_search_action_and_guardrails(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    search_payload = (
+        '{"action": "search", "query": "Claude latest model December 2026", '
+        '"time_range": "month", "topic": "news", "reason": "check latest release"}'
+    )
+
+    with install_client(response=FakeResponse(body=choice(search_payload))):
+        res = await openrouter.chat_with_history(
+            [{"role": "user", "content": "Claudeの最新モデルって？"}],
+            allow_web_search=True,
+            web_search_hint="Claudeの最新モデル",
+            search_steps_remaining=3,
+        )
+
+    assert res == {
+        "action": "search",
+        "query": "Claude latest model December 2026",
+        "time_range": "month",
+        "topic": "news",
+        "reaction": "",
+        "reply": "",
+        "reason": "check latest release",
+    }
+    sys_msg = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert "# 自律 Web 検索機能（残り 3 回）" in sys_msg
+    assert "対象ヒント: Claudeの最新モデル" in sys_msg
+
+    # allow_web_search=False のときは action="search" を返さずフォールバックする
+    with install_client(response=FakeResponse(body=choice(search_payload))):
+        blocked_res = await openrouter.chat_with_history(
+            [{"role": "user", "content": "まとめ"}],
+            allow_web_search=False,
+            search_used=True,
+        )
+
+    assert blocked_res["action"] != "search"
+    final_sys_msg = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert "これ以上の追加検索はできません" in final_sys_msg
+    assert '必ず action は "reply"' in final_sys_msg
