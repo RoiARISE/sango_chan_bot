@@ -378,8 +378,12 @@ async def run_llm(
             convo_context += " 話題が一区切りついている場合は、無理に会話を続けず react（リアクションのみで終了）を選択してフェードアウトしてください。"
 
         try:
-            working_messages = list(messages_for_llm)
+            search_history_blocks: list[str] = []
+            if web_search_context:
+                search_history_blocks.append(web_search_context)
+
             search_steps_used = 0
+            empty_retried = False
             max_steps = (
                 config.WEB_SEARCH_MAX_STEPS
                 if max_search_steps is None
@@ -388,9 +392,10 @@ async def run_llm(
             can_search = web_search_executor is not None and max_steps > 0
             result: dict = {}
 
-            for _ in range(max_steps + 1):
+            while True:
                 remaining = max(0, max_steps - search_steps_used)
                 allow_search_now = can_search and remaining > 0
+                combined_search_context = "\n\n".join(search_history_blocks)
                 call_kwargs: dict = {
                     "user_profile": user_profile,
                     "intimacy": intimacy,
@@ -399,7 +404,7 @@ async def run_llm(
                     "intent_hint": intent_hint,
                     "reply_context": reply_context,
                     "user_intro_context": user_intro_context,
-                    "web_search_context": web_search_context,
+                    "web_search_context": combined_search_context,
                 }
                 if web_search_executor is not None or search_steps_used > 0:
                     call_kwargs.update(
@@ -410,7 +415,7 @@ async def run_llm(
                     )
 
                 result = await openrouter.chat_with_history(
-                    working_messages,
+                    messages_for_llm,
                     **call_kwargs,
                 )
 
@@ -440,23 +445,22 @@ async def run_llm(
                     )
                     if not can_continue:
                         can_search = False
-                    working_messages.append(
-                        {
-                            "role": "assistant",
-                            "content": (
-                                f"[Web検索を実行: query={query}, "
-                                f"time_range={time_range}, topic={topic}]"
-                            ),
-                        }
+                    search_history_blocks.append(
+                        f"### 検索結果 ({search_steps_used}/{max_steps}回目)\n{feedback_text}"
                     )
-                    working_messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                f"[システムからの検索結果通知（{search_steps_used}/{max_steps}回目・参考情報）]\n"
-                                f"{feedback_text}"
-                            ),
-                        }
+                    continue
+
+                if (
+                    result.get("reason") == "empty_content"
+                    and (search_steps_used > 0 or allow_search_now)
+                    and not empty_retried
+                ):
+                    empty_retried = True
+                    can_search = False
+                    logger.warning(
+                        "[%s] LLM応答が空だったため、回答専用モードで1回リトライします (search_steps_used=%d)",
+                        user_name,
+                        search_steps_used,
                     )
                     continue
 
