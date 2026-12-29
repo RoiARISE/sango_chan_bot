@@ -1067,3 +1067,336 @@ async def test_handle_stops_when_relation_lookup_fails(handler, msk):
     await handler.handle(fakes.note(user_id="user-1", text="@bot こんにちは"))
 
     assert not msk.created_notes()
+
+
+# ---------------------------------------------------------------------------
+# FF user introduction (Issue #35 item 3)
+# ---------------------------------------------------------------------------
+
+
+async def test_user_intro_disabled_by_default_skips_lookup(handler, msk, store, monkeypatch):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", False)
+    store.ensure_user("u-bob", "bob", "ボブ")
+
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "ふーん", "reason": "ok"}
+    )
+    msk.users_show = mock.Mock(side_effect=AssertionError("users_show must not be called"))
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango ボブさんってどんな人？"))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["user_intro_context"] == ""
+
+
+async def test_user_intro_by_mention_passes_public_bio_pinned_and_description(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", True)
+
+    store.ensure_user("u-bob", "bob", "ボブ")
+    store.set_nickname("u-bob", "ひみつのあだ名", "bob")
+    store.set_profile("u-bob", "コーヒーとカメラが好きな穏やかな人", "bob")
+    store.change_intimacy("u-bob", 88, "bob")
+
+    bob_profile = {
+        "id": "u-bob",
+        "username": "bob",
+        "name": "ボブ",
+        "description": "写真撮ってます @friend よろしく",
+        "isFollowing": True,
+        "isFollowed": True,
+        "pinnedNotes": [
+            {
+                "id": "p1",
+                "userId": "u-bob",
+                "visibility": "public",
+                "text": "フィルムカメラが趣味です @other",
+                "cw": None,
+                "files": [],
+            }
+        ],
+    }
+    users_show = mock.Mock(return_value=bob_profile)
+    msk.users_show = users_show
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={
+            "action": "reply",
+            "reaction": "❤️",
+            "reply": "@bob さんは写真が好きな人だよ",
+            "reason": "intro",
+        }
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(
+            fakes.note(user_id="user-1", text="@sango @bob@remote.example ってどんな人？")
+        )
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 1)
+
+    users_show.assert_called_once_with(username="bob", host="remote.example")
+    ctx = run_llm.await_args.kwargs["user_intro_context"]
+    assert "FF内の別ユーザー" in ctx
+    assert "ボブ" in ctx
+    assert "写真撮ってます @\u200bfriend よろしく" in ctx
+    assert "コーヒーとカメラが好きな穏やかな人" in ctx
+    assert "フィルムカメラが趣味です @\u200bother" in ctx
+    # 親密度と登録あだ名は絶対に含めない
+    assert "88" not in ctx
+    assert "ひみつのあだ名" not in ctx
+
+    # 返信本文の @ メンションも無害化される
+    sent_text = msk.created_notes()[-1]["text"]
+    assert "@\u200bbob" in sent_text
+    assert "@bob" not in sent_text
+
+
+async def test_user_intro_filters_pinned_notes_strictly(msk, store, monkeypatch):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", True)
+
+    long_text = "あ" * 300
+    profile = {
+        "id": "u-bob",
+        "username": "bob",
+        "name": "ボブ",
+        "description": "bio",
+        "isFollowing": True,
+        "isFollowed": True,
+        "pinnedNotes": [
+            {"id": "skip-home", "userId": "u-bob", "visibility": "home", "text": "ホーム限定"},
+            {"id": "skip-flw", "userId": "u-bob", "visibility": "followers", "text": "フォロワー限定"},
+            {"id": "skip-spec", "userId": "u-bob", "visibility": "specified", "text": "ダイレクト"},
+            {"id": "skip-cw", "userId": "u-bob", "visibility": "public", "cw": "ネタバレ", "text": "CW本文"},
+            {"id": "skip-sens-note", "userId": "u-bob", "visibility": "public", "isSensitive": True, "text": "センシティブ投稿"},
+            {
+                "id": "skip-sens-file",
+                "userId": "u-bob",
+                "visibility": "public",
+                "text": "センシティブ画像付き",
+                "files": [{"type": "image/png", "isSensitive": True}],
+            },
+            {"id": "skip-reply", "userId": "u-bob", "visibility": "public", "replyId": "n0", "text": "リプライ"},
+            {"id": "skip-renote", "userId": "u-bob", "visibility": "public", "renoteId": "n1", "text": "引用"},
+            {"id": "skip-other", "userId": "someone-else", "visibility": "public", "text": "他人のノート"},
+            {"id": "skip-empty", "userId": "u-bob", "visibility": "public", "text": "   "},
+            {"id": "ok-1", "userId": "u-bob", "visibility": "public", "text": "公開ピン1 @mention"},
+            {"id": "ok-2", "userId": "u-bob", "visibility": "public", "text": long_text},
+            {"id": "ok-3", "userId": "u-bob", "visibility": "public", "text": "公開ピン3"},
+            {"id": "ok-4-over-limit", "userId": "u-bob", "visibility": "public", "text": "4件目は入らない"},
+        ],
+    }
+    msk.users_show = mock.Mock(return_value=profile)
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "紹介だよ", "reason": "intro"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango @bob のこと教えて"))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    ctx = run_llm.await_args.kwargs["user_intro_context"]
+    assert "公開ピン1 @\u200bmention" in ctx
+    assert ("あ" * 250 + "…") in ctx
+    assert "公開ピン3" in ctx
+    for forbidden in (
+        "ホーム限定",
+        "フォロワー限定",
+        "ダイレクト",
+        "CW本文",
+        "センシティブ投稿",
+        "センシティブ画像付き",
+        "リプライ",
+        "引用",
+        "他人のノート",
+        "4件目は入らない",
+    ):
+        assert forbidden not in ctx
+
+
+async def test_user_intro_resolves_by_display_name_and_nickname_with_honorific(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", True)
+
+    store.ensure_user("u-alice", "alice", "アリス")
+    store.set_nickname("u-alice", "ありちゃん", "alice")
+    store.set_profile("u-alice", "紅茶が大好き", "alice")
+
+    alice_profile = {
+        "id": "u-alice",
+        "username": "alice",
+        "name": "アリス",
+        "description": "紅茶派",
+        "isFollowing": True,
+        "isFollowed": True,
+    }
+    users_show = mock.Mock(return_value=alice_profile)
+    msk.users_show = users_show
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "紅茶が好きな人だよ", "reason": "intro"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango ありちゃんのこと教えて"))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    users_show.assert_called_once_with(user_id="u-alice")
+    ctx = run_llm.await_args.kwargs["user_intro_context"]
+    assert "公開表示名: アリス" in ctx
+    assert "紅茶派" in ctx
+    assert "紅茶が大好き" in ctx
+    assert "ありちゃん" not in ctx
+
+
+@pytest.mark.parametrize(
+    "scenario,query_text,users_show_mock",
+    [
+        (
+            "non_ff_one_way",
+            "@sango @stranger ってどんな人？",
+            mock.Mock(
+                return_value={
+                    "id": "u-stranger",
+                    "username": "stranger",
+                    "name": "部外者",
+                    "description": "秘密のbio",
+                    "isFollowing": True,
+                    "isFollowed": False,
+                    "pinnedNotes": [{"id": "p", "userId": "u-stranger", "visibility": "public", "text": "秘密ピン"}],
+                }
+            ),
+        ),
+        (
+            "nobot_user",
+            "@sango @quiet ってどんな人？",
+            mock.Mock(
+                return_value={
+                    "id": "u-quiet",
+                    "username": "quiet",
+                    "name": "静かな人",
+                    "description": "よろしく #nobot",
+                    "isFollowing": True,
+                    "isFollowed": True,
+                    "pinnedNotes": [{"id": "p", "userId": "u-quiet", "visibility": "public", "text": "見せないピン"}],
+                }
+            ),
+        ),
+        (
+            "unknown_name",
+            "@sango 知らない人ってどんな人？",
+            mock.Mock(side_effect=AssertionError("should not call users_show")),
+        ),
+        (
+            "api_error",
+            "@sango @broken ってどんな人？",
+            mock.Mock(side_effect=RuntimeError("api down")),
+        ),
+    ],
+)
+async def test_user_intro_hides_reason_for_non_ff_nobot_missing_and_api_error(
+    msk, store, monkeypatch, scenario, query_text, users_show_mock
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", True)
+    msk.users_show = users_show_mock
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "よく知らないんだ", "reason": "not_found"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text=query_text))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    ctx = run_llm.await_args.kwargs["user_intro_context"]
+    assert ctx == mention._USER_INTRO_NOT_FOUND_CONTEXT
+    assert "秘密" not in ctx
+    assert "見せない" not in ctx
+    assert "nobot" not in ctx.lower()
+
+
+async def test_user_intro_ambiguous_name_requests_clarification(msk, store, monkeypatch):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", True)
+
+    store.ensure_user("u-a", "alice_a", "たろう")
+    store.ensure_user("u-b", "alice_b", "たろう")
+    msk.users_show = mock.Mock(side_effect=AssertionError("users_show must not be called"))
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "どっちのたろうさん？", "reason": "ambiguous"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango たろうさんってどんな人？"))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["user_intro_context"] == mention._USER_INTRO_AMBIGUOUS_CONTEXT
+
+
+async def test_user_intro_self_request_is_allowed(msk, store, monkeypatch):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", True)
+
+    store.set_profile("user-1", "夜更かししがち", "user_1")
+    msk.users_show = mock.Mock(
+        return_value={
+            "id": "user-1",
+            "username": "user_1",
+            "name": "みー",
+            "description": "ゲーム好き",
+            "isFollowing": True,
+            "isFollowed": True,
+        }
+    )
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "夜更かししがちだよね", "reason": "self"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango わたしのこと教えて"))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    ctx = run_llm.await_args.kwargs["user_intro_context"]
+    assert "質問者本人" in ctx
+    assert "ゲーム好き" in ctx
+    assert "夜更かししがち" in ctx
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "@sango さんごってどんな人？",
+        "@sango 今日の天気について教えて",
+        "@sango Pythonについて教えて",
+        "@sango @sango ってどんな人？",
+    ],
+)
+async def test_user_intro_ignores_bot_self_and_generic_terms(msk, store, monkeypatch, text):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "FF_USER_INTRO_ENABLE", True)
+    msk.users_show = mock.Mock(side_effect=AssertionError("users_show must not be called"))
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "うーん", "reason": "normal"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text=text))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["user_intro_context"] == ""

@@ -411,3 +411,26 @@ async def test_monologue_returns_false_on_errors(monkeypatch):
 
     with install_client(error=RuntimeError("network down")):
         assert (await openrouter.generate_timeline_monologue(["話題1"]))["should_post"] is False
+
+
+async def test_chat_with_history_includes_user_intro_context_in_system_prompt(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    payload = '{"action": "reply", "reaction": "❤️", "reply": "ボブさんは写真好きな人だよ", "reason": "ok"}'
+
+    with install_client(response=FakeResponse(body=choice(payload))):
+        await openrouter.chat_with_history(
+            [{"role": "user", "content": "ボブさんってどんな人？"}],
+            user_intro_context="対象種別: FF内の別ユーザー\n公開表示名: ボブ",
+        )
+
+    system_msg = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert "# 紹介を求められたユーザーに関する参考情報" in system_msg
+    assert "公開表示名: ボブ" in system_msg
+    assert '必ず action は "reply"' in system_msg
+    assert "「@」メンションを含めないでください" in system_msg
+
+    with install_client(response=FakeResponse(body=choice(payload))):
+        await openrouter.chat_with_history([{"role": "user", "content": "やあ"}])
+
+    plain_system_msg = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert "# 紹介を求められたユーザーに関する参考情報" not in plain_system_msg

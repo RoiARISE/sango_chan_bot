@@ -24,7 +24,9 @@ async def _safe_run(coro, name: str):
 class MyBot:
     def __init__(self, msk: Misskey):
         self.msk = msk
-        self.my_id = self.msk.i()["id"]
+        me = self.msk.i()
+        self.my_id = me["id"]
+        self.my_username = me.get("username") or ""
 
         self._store = UserStore(
             config.USER_DB_FILE,
@@ -36,7 +38,11 @@ class MyBot:
 
         self._follow_handler = FollowHandler(msk, self._store)
         self._mention_handler = MentionHandler(
-            msk, self._store, config.ADMIN_ID, cleanup_callback=self.run_manual_cleanup
+            msk,
+            self._store,
+            config.ADMIN_ID,
+            cleanup_callback=self.run_manual_cleanup,
+            my_username=self.my_username,
         )
         self._timeline_handler = TimelineHandler(msk, self._store, self.my_id)
 

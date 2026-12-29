@@ -241,3 +241,106 @@ def test_database_persists_utf8_values(make_store, tmp_path):
     reloaded = UserStore(str(tmp_path / "user_data.sqlite3"), FakeMsk(), "bot-id")
     reloaded.load()
     assert reloaded.get("user-1")["nickname"] == "さんご"
+
+
+def test_migration_4_adds_display_name_to_existing_v3_database(tmp_path):
+    import sqlite3
+
+    db_path = tmp_path / "legacy_v3.sqlite3"
+    conn = sqlite3.connect(str(db_path))
+    with conn:
+        conn.execute(
+            """
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                applied_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE users (
+                id TEXT PRIMARY KEY,
+                username TEXT NOT NULL DEFAULT '',
+                nickname TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                intimacy INTEGER NOT NULL DEFAULT 0,
+                last_intimacy_increment_date TEXT NOT NULL DEFAULT ''
+            )
+            """
+        )
+        conn.executemany(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)",
+            [
+                (1, "create_users_table", "2026-01-01T00:00:00Z"),
+                (2, "import_legacy_json", "2026-01-01T00:00:00Z"),
+                (3, "sanitize_nicknames", "2026-01-01T00:00:00Z"),
+            ],
+        )
+        conn.execute(
+            "INSERT INTO users (id, username, nickname, description) VALUES (?, ?, ?, ?)",
+            ("u1", "alice", "ありす", "紅茶が好き"),
+        )
+    conn.close()
+
+    store = UserStore(str(db_path), FakeMsk(), "bot-id")
+    store.load()
+    record = store.get("u1")
+    assert record["username"] == "alice"
+    assert record["nickname"] == "ありす"
+    assert record["description"] == "紅茶が好き"
+    assert record["display_name"] == ""
+    store.close()
+
+
+def test_sync_followings_updates_display_name_without_overwriting_username(make_store):
+    msk = FakeMsk(
+        pages=[
+            [
+                {"followee": {"id": "u0", "username": "new_name", "name": "アリス"}},
+                {"followee": {"id": "u1", "username": "bob", "name": "ボブ"}},
+            ]
+        ]
+    )
+    store = make_store(msk)
+    store.set_nickname("u0", "みー", "old_name")
+
+    store.sync_followings()
+
+    assert store.get("u0")["username"] == "old_name"
+    assert store.get("u0")["nickname"] == "みー"
+    assert store.get("u0")["display_name"] == "アリス"
+    assert store.get("u1")["username"] == "bob"
+    assert store.get("u1")["display_name"] == "ボブ"
+
+
+def test_find_users_by_query_priority_honorifics_and_ambiguity(make_store):
+    store = make_store()
+    store.ensure_user("u1", "alice", "アリス")
+    store.set_nickname("u1", "ありちゃん", "alice")
+    store.change_intimacy("u1", 50, "alice")
+
+    store.ensure_user("u2", "bob", "同じ名前")
+    store.ensure_user("u3", "carol", "同じ名前")
+    # display_name が u1 の username と同じでも username 優先で u1 が返る
+    store.ensure_user("u4", "dave", "alice")
+
+    # username 完全一致（大文字小文字無視・優先順位1）
+    by_username = store.find_users_by_query("ALICE")
+    assert [u["id"] for u in by_username] == ["u1"]
+    assert "intimacy" not in by_username[0]
+
+    # display_name + 敬称除去
+    by_display = store.find_users_by_query("アリスさん")
+    assert [u["id"] for u in by_display] == ["u1"]
+
+    # nickname + 引用符除去
+    by_nick = store.find_users_by_query("「ありちゃん」")
+    assert [u["id"] for u in by_nick] == ["u1"]
+
+    # 同一優先順位で複数人一致したら全件返す
+    ambiguous = store.find_users_by_query("同じ名前さん")
+    assert [u["id"] for u in ambiguous] == ["u2", "u3"]
+
+    assert store.find_users_by_query("存在しない人") == []
