@@ -347,44 +347,39 @@ class MentionHandler:
         user_id = user["id"]
 
         if user_id != self._admin_id:
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="この機能は使える人が限られてるんだ。ゴメンね",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
 
-        await asyncio.to_thread(
-            self._msk.notes_create,
+        await self._note_poster.reply(
+            note,
             text="関係性のクリーンアップを確認するから、少し待っててね……",
-            reply_id=note["id"],
-            **self._reply_audience_kwargs(note)
+            **self._legacy_reply_overrides(note),
         )
 
         if self._cleanup_callback:
             try:
                 checked_count, removed_count = await self._cleanup_callback()
-                await asyncio.to_thread(
-                    self._msk.notes_create,
+                await self._note_poster.reply(
+                    note,
                     text=f"終わったよー\n検証対象: {checked_count}人\n削除/解除対象: {removed_count}人",
-                    reply_id=note["id"],
-                    **self._reply_audience_kwargs(note)
+                    **self._legacy_reply_overrides(note),
                 )
             except Exception:
                 logger.error("手動クリーンアップ実行エラー", exc_info=True)
-                await asyncio.to_thread(
-                    self._msk.notes_create,
+                await self._note_poster.reply(
+                    note,
                     text="ごめん、クリーンアップ中にエラーが発生しちゃったみたい……",
-                    reply_id=note["id"],
-                    **self._reply_audience_kwargs(note)
+                    **self._legacy_reply_overrides(note),
                 )
         else:
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="クリーンアップ機能が正しく設定されていないみたいだよ",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_nickname_set(self, note: dict) -> None:
@@ -394,36 +389,32 @@ class MentionHandler:
 
         nickname = utils.extract_nickname(text)
         if not nickname:
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="えっと、名前がうまく聞き取れなかったかも……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
         if len(nickname) > config.MAX_NICKNAME_LENGTH:
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text=f"えぇっと、その名前はちょっと長いかも……\n{config.MAX_NICKNAME_LENGTH}文字以内にしてほしいな",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
         sanitized = utils.sanitize_nickname(nickname)
         if not utils.validate_nickname(sanitized):
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="えぇっと、その名前はちょっと……、だめかも……",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             return
         self._store.set_nickname(user_id, sanitized, user.get("username", ""))
-        await asyncio.to_thread(
-            self._msk.notes_create,
+        await self._note_poster.reply(
+            note,
             text=f"わかった。これからは{sanitized}さんって呼ぶね\nこれからもよろしくね、{sanitized}さん",
-            reply_id=note["id"],
-            **self._reply_audience_kwargs(note)
+            **self._legacy_reply_overrides(note),
         )
         logger.info("あだ名を登録: %s -> %s", user_id, sanitized)
 
@@ -440,19 +431,17 @@ class MentionHandler:
                 new_name = self._store.get_display_name(user_id, mentioner_data)
             except Exception:
                 new_name = user.get("username", user_id)
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text=f"うん、「{old_nickname}」さんって呼び方は忘れたよ。これからは{new_name}さんって呼ぶね",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
             logger.info("あだ名をリセット: %s", user_id)
         else:
-            await asyncio.to_thread(
-                self._msk.notes_create,
+            await self._note_poster.reply(
+                note,
                 text="もともと特別な呼び名は登録されていないみたいだよ",
-                reply_id=note["id"],
-                **self._reply_audience_kwargs(note)
+                **self._legacy_reply_overrides(note),
             )
 
     async def _handle_speedtest(self, note: dict) -> None:
