@@ -32,5 +32,5 @@ if __name__ == "__main__":
     try:
         asyncio.run(_run())
     except KeyboardInterrupt:
-        msk.notes_create(text="うとうと……")
+        asyncio.run(sango_chan.note_poster.standalone("うとうと……", truncate=False))
         logger.info("botを停止します")
