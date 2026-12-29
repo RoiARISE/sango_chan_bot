@@ -463,23 +463,31 @@ class MentionHandler:
             )
             return
 
-        force = "強制" in (note.get("text") or "")
+        raw_text = note.get("text") or ""
+        scan_all = "全件" in raw_text
+        force = "強制" in raw_text
 
         async with self._emoji_scan_lock:
-            await self._note_poster.reply(
-                note,
-                text="了解、カスタム絵文字を見て覚えるから少し待っててね……",
+            start_msg = (
+                "了解、自鯖のカスタム絵文字を全件まとめて見て覚えるから少し待っててね……"
+                if scan_all
+                else "了解、カスタム絵文字を見て覚えるから少し待っててね……"
             )
+            await self._note_poster.reply(note, text=start_msg)
             await self._emoji_catalog.refresh()
             self._emoji_catalog.load_descriptions()
 
-            targets = self._emoji_catalog.get_palette_emojis()
+            targets = (
+                self._emoji_catalog.get_all_emojis()
+                if scan_all
+                else self._emoji_catalog.get_palette_emojis()
+            )
             if not targets:
                 await self._note_poster.reply(
                     note,
                     text=(
                         "スキャン対象の絵文字が見つからなかったよ。"
-                        "CUSTOM_EMOJI_CATEGORIES か CUSTOM_EMOJI_ALLOWLIST を設定してみてね"
+                        "「絵文字スキャン 全件」を試すか、CUSTOM_EMOJI_CATEGORIES / CUSTOM_EMOJI_ALLOWLIST を設定してみてね"
                     ),
                 )
                 return
@@ -487,6 +495,7 @@ class MentionHandler:
             learned = 0
             skipped = 0
             failed = 0
+            pending: list[tuple[emoji_catalog_mod.CustomEmoji, str]] = []
 
             for emoji in targets:
                 if not force and self._emoji_catalog.get_description(emoji.name):
@@ -502,30 +511,89 @@ class MentionHandler:
                     failed += 1
                     continue
 
-                desc = await openrouter.describe_custom_emoji(
-                    emoji.name,
-                    validated_url,
-                    category=emoji.category,
-                    aliases=emoji.aliases,
-                )
-                if desc:
-                    self._emoji_catalog.set_description(emoji.name, desc)
-                    learned += 1
+                pending.append((emoji, validated_url))
+
+            batch_size = max(1, config.CUSTOM_EMOJI_SCAN_BATCH_SIZE)
+            total = len(targets)
+            processed = skipped + failed
+
+            for start in range(0, len(pending), batch_size):
+                chunk = pending[start : start + batch_size]
+                batch_learned = 0
+                missing: list[tuple[emoji_catalog_mod.CustomEmoji, str]] = []
+
+                if len(chunk) > 1:
+                    batch_items = [
+                        {
+                            "name": emoji.name,
+                            "url": validated_url,
+                            "category": emoji.category,
+                            "aliases": emoji.aliases,
+                        }
+                        for emoji, validated_url in chunk
+                    ]
+                    batch_result = await openrouter.describe_custom_emojis_batch(batch_items)
+                    if batch_result is None:
+                        missing = list(chunk)
+                    else:
+                        for emoji, validated_url in chunk:
+                            entry = batch_result.get(emoji.name)
+                            if entry is not None:
+                                self._emoji_catalog.set_description(
+                                    emoji.name,
+                                    entry["description"],
+                                    tags=entry.get("tags", ()),
+                                    reaction_ready=entry.get("reaction_ready", True),
+                                )
+                                learned += 1
+                                batch_learned += 1
+                            else:
+                                missing.append((emoji, validated_url))
                 else:
-                    failed += 1
+                    missing = list(chunk)
 
-                await asyncio.sleep(0.5)
-
-            if learned > 0:
-                try:
-                    self._emoji_catalog.save_descriptions()
-                except Exception:
-                    logger.error("絵文字説明辞書の保存に失敗しました", exc_info=True)
-                    await self._note_poster.reply(
-                        note,
-                        text="絵文字の読み取りはできたけど、辞書の保存に失敗しちゃったみたい……",
+                # バッチ失敗または結果漏れがあった絵文字だけ1枚ずつフォールバック
+                for emoji, validated_url in missing:
+                    entry = await openrouter.describe_custom_emoji_entry(
+                        emoji.name,
+                        validated_url,
+                        category=emoji.category,
+                        aliases=emoji.aliases,
                     )
-                    return
+                    if entry is not None:
+                        self._emoji_catalog.set_description(
+                            emoji.name,
+                            entry["description"],
+                            tags=entry.get("tags", ()),
+                            reaction_ready=entry.get("reaction_ready", True),
+                        )
+                        learned += 1
+                        batch_learned += 1
+                    else:
+                        failed += 1
+                    await asyncio.sleep(0.2)
+
+                if batch_learned > 0:
+                    try:
+                        self._emoji_catalog.save_descriptions()
+                    except Exception:
+                        logger.error("絵文字説明辞書の途中保存に失敗しました", exc_info=True)
+                        await self._note_poster.reply(
+                            note,
+                            text="絵文字の読み取りはできたけど、辞書の保存に失敗しちゃったみたい……",
+                        )
+                        return
+
+                processed += len(chunk)
+                logger.info(
+                    "カスタム絵文字スキャン進捗: %d/%d (新規: %d, スキップ: %d, 失敗: %d)",
+                    processed,
+                    total,
+                    learned,
+                    skipped,
+                    failed,
+                )
+                await asyncio.sleep(0.5)
 
             await self._note_poster.reply(
                 note,
@@ -1387,7 +1455,9 @@ class MentionHandler:
 
             if config.CUSTOM_EMOJI_ENABLE and config.LLM_ENABLE:
                 await self._emoji_catalog.ensure_loaded()
-                reaction_emoji_palette = self._emoji_catalog.build_reaction_palette_text()
+                reaction_emoji_palette = self._emoji_catalog.build_reaction_palette_text(
+                    query_text=cleaned_text
+                )
 
                 # 直接添付画像も親ノート画像も無く、絵文字単体〜短文のときだけオンデマンド視覚認識
                 if not validated_image_urls:

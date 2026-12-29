@@ -737,3 +737,205 @@ async def describe_custom_emoji(
         logger.warning("カスタム絵文字説明生成のレスポンスパースエラー: name=%s", name, exc_info=True)
 
     return ""
+
+
+def _normalize_emoji_entry(raw: object) -> dict | None:
+    """LLM から返されたカスタム絵文字エントリを正規化する。"""
+    if isinstance(raw, str):
+        cleaned = " ".join(raw.strip().splitlines()).strip().strip("「」\"'")
+        if not cleaned:
+            return None
+        if len(cleaned) > 60:
+            cleaned = cleaned[:60] + "…"
+        return {"description": cleaned, "tags": [], "reaction_ready": True}
+
+    if not isinstance(raw, dict):
+        return None
+
+    desc_raw = raw.get("description")
+    if not isinstance(desc_raw, str):
+        return None
+    desc = " ".join(desc_raw.strip().splitlines()).strip().strip("「」\"'")
+    if not desc:
+        return None
+    if len(desc) > 60:
+        desc = desc[:60] + "…"
+
+    raw_tags = raw.get("tags") or []
+    tags: list[str] = []
+    if isinstance(raw_tags, list):
+        for tag in raw_tags:
+            if isinstance(tag, str) and tag.strip():
+                t = tag.strip()
+                if t not in tags:
+                    tags.append(t)
+            if len(tags) >= 5:
+                break
+
+    reaction_ready = raw.get("reaction_ready", True) is not False
+    return {
+        "description": desc,
+        "tags": tags,
+        "reaction_ready": reaction_ready,
+    }
+
+
+async def describe_custom_emoji_entry(
+    name: str,
+    image_url: str,
+    *,
+    category: str = "",
+    aliases: tuple[str, ...] = (),
+) -> dict | None:
+    """カスタム絵文字1枚から構造化説明（description / tags / reaction_ready）を生成する。"""
+    if not config.LLM_ENABLE or not image_url:
+        return None
+
+    hints = [f"絵文字名: :{name}:"]
+    if category:
+        hints.append(f"カテゴリ: {category}")
+    if aliases:
+        hints.append(f"参考別名: {', '.join(aliases[:5])}")
+
+    prompt = (
+        "添付されたカスタム絵文字の画像を分析し、以下のJSONオブジェクトのみを出力してください。\n"
+        "絵文字名や別名と実際の絵柄が一致しない場合もあるため、必ず画像そのものの見た目を優先してください。\n"
+        '{"description": "見た目・表情・文字・使いどころの短い日本語1行説明（40文字以内）", '
+        '"tags": ["用途や感情の短い日本語タグ（2〜4個）"], '
+        '"reaction_ready": true または false（日常の返事リアクションに使いやすいなら true、極端な内輪ネタや使いどころが狭すぎるものは false）}\n'
+        + " / ".join(hints)
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
+        }
+    ]
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                url=f"{config.LLM_ENDPOINT}/chat/completions",
+                headers=_get_auth_headers(),
+                json=_build_chat_payload(messages),
+                timeout=config.LLM_TIMEOUT,
+            )
+        except Exception:
+            logger.warning("カスタム絵文字構造化説明生成のLLM通信エラー: name=%s", name, exc_info=True)
+            return None
+
+    if not response.is_success:
+        logger.warning(
+            "カスタム絵文字構造化説明生成のLLMエラーレスポンス: name=%s, status=%s",
+            name,
+            response.status_code,
+        )
+        return None
+
+    try:
+        body = response.json()
+        choices = body.get("choices")
+        if choices and isinstance(choices, list):
+            content = choices[0].get("message", {}).get("content")
+            if isinstance(content, str) and content.strip():
+                parsed = _extract_json_dict(content)
+                if parsed is not None:
+                    entry = _normalize_emoji_entry(parsed)
+                    if entry is not None:
+                        return entry
+                return _normalize_emoji_entry(content)
+    except Exception:
+        logger.warning("カスタム絵文字構造化説明生成のパースエラー: name=%s", name, exc_info=True)
+
+    return None
+
+
+async def describe_custom_emojis_batch(
+    items: list[dict],
+) -> dict[str, dict] | None:
+    """複数枚のカスタム絵文字画像を1回のLLM呼び出しでまとめて分析し、絵文字名 -> 構造化説明辞書を返す。"""
+    if not config.LLM_ENABLE or not items:
+        return None
+
+    names = [str(item["name"]) for item in items if item.get("name") and item.get("url")]
+    if not names:
+        return None
+
+    prompt = (
+        "以下に番号付きで並んだ複数のカスタム絵文字画像をそれぞれ分析し、"
+        "絵文字名（コロンなし）をキーとする1つのJSONオブジェクトのみを出力してください。\n"
+        "絵文字名や別名と実際の絵柄が一致しない場合もあるため、必ず画像そのものの見た目・表情・文字を優先してください。\n"
+        "出力フォーマット（マークダウン装飾や余計な文章は一切含めないこと）:\n"
+        "{\n"
+        '  "絵文字名": {\n'
+        '    "description": "見た目・表情・文字・使いどころの短い日本語1行説明（40文字以内）",\n'
+        '    "tags": ["用途や感情の短い日本語タグ（2〜4個）"],\n'
+        '    "reaction_ready": true または false（日常の返事リアクションに使いやすいなら true、極端な内輪ネタや使いどころが狭すぎるものは false）\n'
+        "  }\n"
+        "}"
+    )
+
+    content_parts: list[dict] = [{"type": "text", "text": prompt}]
+    for idx, item in enumerate(items, start=1):
+        name = item.get("name")
+        url = item.get("url")
+        if not name or not url:
+            continue
+        meta = [f"[{idx}] 絵文字名: {name}"]
+        if item.get("category"):
+            meta.append(f"カテゴリ: {item['category']}")
+        if item.get("aliases"):
+            meta.append(f"参考別名: {', '.join(list(item['aliases'])[:5])}")
+        content_parts.append({"type": "text", "text": " / ".join(meta)})
+        content_parts.append({"type": "image_url", "image_url": {"url": url}})
+
+    messages = [{"role": "user", "content": content_parts}]
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                url=f"{config.LLM_ENDPOINT}/chat/completions",
+                headers=_get_auth_headers(),
+                json=_build_chat_payload(messages),
+                timeout=config.LLM_TIMEOUT,
+            )
+        except Exception:
+            logger.warning("カスタム絵文字バッチ説明生成のLLM通信エラー (count=%d)", len(items), exc_info=True)
+            return None
+
+    if not response.is_success:
+        logger.warning(
+            "カスタム絵文字バッチ説明生成のLLMエラーレスポンス: status=%s, count=%d",
+            response.status_code,
+            len(items),
+        )
+        return None
+
+    try:
+        body = response.json()
+        choices = body.get("choices")
+        if choices and isinstance(choices, list):
+            content = choices[0].get("message", {}).get("content")
+            if isinstance(content, str) and content.strip():
+                parsed = _extract_json_dict(content)
+                if isinstance(parsed, dict):
+                    valid_names = set(names)
+                    results: dict[str, dict] = {}
+                    for raw_key, raw_val in parsed.items():
+                        if not isinstance(raw_key, str):
+                            continue
+                        clean_key = raw_key.strip().strip(":")
+                        if clean_key not in valid_names:
+                            continue
+                        entry = _normalize_emoji_entry(raw_val)
+                        if entry is not None:
+                            results[clean_key] = entry
+                    if results:
+                        return results
+    except Exception:
+        logger.warning("カスタム絵文字バッチ説明生成のパースエラー", exc_info=True)
+
+    return None

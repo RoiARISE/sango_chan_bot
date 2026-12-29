@@ -1773,9 +1773,11 @@ async def test_emoji_admin_commands_gate_and_scan_flow(msk, store, tmp_path, mon
     assert "同期したよ" in msk.created_notes()[-1]["text"]
 
     # 管理者: スキャン（blob_03は既存スキップ、good_01は新規学習、vecはSVGで失敗・非対応）
-    describe_mock = mock.AsyncMock(return_value="サムズアップする手（了解の時）")
+    entry_mock = mock.AsyncMock(
+        return_value={"description": "サムズアップする手（了解の時）", "tags": ["了解"], "reaction_ready": True}
+    )
     with mock.patch.object(mention.image_utils, "validate_image_url", mock.AsyncMock(side_effect=lambda u: u)), \
-         mock.patch.object(mention.openrouter, "describe_custom_emoji", describe_mock), \
+         mock.patch.object(mention.openrouter, "describe_custom_emoji_entry", entry_mock), \
          mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
         await handler.handle(fakes.note(nid="c3", user_id="admin-id", text="@sango 絵文字スキャン"))
 
@@ -1786,11 +1788,76 @@ async def test_emoji_admin_commands_gate_and_scan_flow(msk, store, tmp_path, mon
     assert catalog.get_description("blob_03") == "布団にくるまる猫"
     assert (tmp_path / "emoji_descriptions.json").exists()
 
-    # 強制スキャン時は既存説明も再生成される
-    force_mock = mock.AsyncMock(return_value="再生成された説明")
+    # 強制スキャン時は既存説明も再生成される（2枚なのでバッチAPIが使われる）
+    force_batch_mock = mock.AsyncMock(
+        return_value={
+            "blob_03": {"description": "再生成された説明", "tags": ["ねこ"], "reaction_ready": True},
+            "good_01": {"description": "再生成2", "tags": ["了解"], "reaction_ready": True},
+        }
+    )
     with mock.patch.object(mention.image_utils, "validate_image_url", mock.AsyncMock(side_effect=lambda u: u)), \
-         mock.patch.object(mention.openrouter, "describe_custom_emoji", force_mock), \
+         mock.patch.object(mention.openrouter, "describe_custom_emojis_batch", force_batch_mock), \
          mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
         await handler.handle(fakes.note(nid="c4", user_id="admin-id", text="@sango 絵文字スキャン 強制"))
     assert "新規学習: 2件 / 既存スキップ: 0件 / 失敗・非対応: 1件" in msk.created_notes()[-1]["text"]
     assert catalog.get_description("blob_03") == "再生成された説明"
+
+
+async def test_emoji_scan_all_batches_saves_incrementally_and_falls_back_on_error(
+    msk, store, tmp_path, monkeypatch
+):
+    from src.services.emoji_catalog import CustomEmoji, EmojiCatalog
+
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_CATEGORIES", ())
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ALLOWLIST", ())
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_SCAN_BATCH_SIZE", 2)
+
+    catalog = EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(tmp_path / "emoji_descriptions.json"),
+    )
+    catalog._emojis = {
+        "e1": CustomEmoji("e1", "", (), "https://cdn.example/e1.png"),
+        "e2": CustomEmoji("e2", "", (), "https://cdn.example/e2.png"),
+        "e3": CustomEmoji("e3", "", (), "https://cdn.example/e3.png"),
+        "e4_bad": CustomEmoji("e4_bad", "", (), "https://cdn.example/e4.gif"),
+    }
+    catalog.refresh = mock.AsyncMock(return_value=True)
+
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+
+    # 1バッチ目(e1, e2)は成功、2バッチ目(e3, e4_bad)はバッチ失敗→1枚ずつフォールバックでe3のみ救済
+    batch_mock = mock.AsyncMock(
+        side_effect=[
+            {
+                "e1": {"description": "絵文字1", "tags": ["嬉しい"], "reaction_ready": True},
+                "e2": {"description": "絵文字2", "tags": ["眠い"], "reaction_ready": True},
+            },
+            None,
+        ]
+    )
+    entry_mock = mock.AsyncMock(
+        side_effect=[
+            {"description": "絵文字3", "tags": ["了解"], "reaction_ready": True},
+            None,
+        ]
+    )
+    save_spy = mock.Mock(wraps=catalog.save_descriptions)
+    catalog.save_descriptions = save_spy
+
+    with mock.patch.object(mention.image_utils, "validate_image_url", mock.AsyncMock(side_effect=lambda u: u)), \
+         mock.patch.object(mention.openrouter, "describe_custom_emojis_batch", batch_mock), \
+         mock.patch.object(mention.openrouter, "describe_custom_emoji_entry", entry_mock), \
+         mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
+        await handler.handle(fakes.note(nid="all-1", user_id="admin-id", text="@sango 絵文字スキャン 全件"))
+
+    assert "新規学習: 3件 / 既存スキップ: 0件 / 失敗・非対応: 1件" in msk.created_notes()[-1]["text"]
+    # 2バッチそれぞれで途中保存される
+    assert save_spy.call_count == 2
+    assert catalog.get_description("e1") == "絵文字1"
+    assert catalog.get_description("e3") == "絵文字3"
+    assert catalog.get_description("e4_bad") == ""

@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import json
 import logging
 import os
+import random
 import re
 from time import monotonic
 
@@ -35,6 +36,29 @@ class CustomEmoji:
     category: str = ""
     aliases: tuple[str, ...] = ()
     url: str = ""
+
+
+@dataclass(frozen=True)
+class EmojiDescription:
+    description: str
+    tags: tuple[str, ...] = ()
+    reaction_ready: bool = True
+
+
+_CONTEXT_KEYWORD_TO_TAGS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("ありがとう", "感謝", "助か", "ありがと"), ("感謝", "ありがとう", "嬉しい", "お礼")),
+    (("おやすみ", "眠い", "ねむい", "寝る", "ねる", "うとうと"), ("眠い", "おやすみ", "寝る", "睡眠")),
+    (("おはよう", "おはよ", "朝"), ("おはよう", "挨拶", "朝")),
+    (("おめでとう", "祝", "すごい", "えらい", "やった", "成功", "最高"), ("お祝い", "すごい", "嬉しい", "拍手", "褒める")),
+    (("草", "笑", "わろ", "面白", "おもしろ", "うける"), ("草", "笑い", "面白い", "ネタ")),
+    (("つらい", "疲れ", "しんど", "大変", "悲しい", "泣"), ("つらい", "疲れ", "悲しい", "慰め", "応援", "癒し")),
+    (("ご飯", "ごはん", "食べ", "おいし", "美味", "お腹", "腹減", "ラーメン", "カレー", "コーヒー", "お茶"), ("食べ物", "おいしい", "飲み物", "ごはん")),
+    (("了解", "わかった", "ok", "オッケー", "おけ", "承知"), ("了解", "OK", "サムズアップ", "承認")),
+    (("えっ", "まじ", "マジ", "驚", "びっくり", "うそ", "嘘"), ("驚き", "びっくり", "衝撃")),
+    (("がんば", "頑張", "応援", "ファイト"), ("応援", "頑張る", "ファイト")),
+    (("ねこ", "猫", "にゃ", "かわい", "可愛"), ("ねこ", "猫", "かわいい", "癒し")),
+    (("寒い", "さむい", "暑い", "あつい", "天気", "雨", "雪", "晴れ"), ("寒い", "暑い", "天気")),
+)
 
 
 def is_supported_emoji_image_url(url: str) -> bool:
@@ -99,7 +123,7 @@ class EmojiCatalog:
         self._descriptions_file = descriptions_file
         self._ttl_seconds = ttl_seconds
         self._emojis: dict[str, CustomEmoji] = {}
-        self._descriptions: dict[str, str] = {}
+        self._descriptions: dict[str, EmojiDescription] = {}
         self._descriptions_loaded = False
         self._loaded_at: float | None = None
         self._lock = asyncio.Lock()
@@ -132,32 +156,82 @@ class EmojiCatalog:
     def get(self, name: str) -> CustomEmoji | None:
         return self._emojis.get(name)
 
-    def get_description(self, name: str) -> str:
+    def get_all_emojis(self) -> list[CustomEmoji]:
+        return list(self._emojis.values())
+
+    def get_description_entry(self, name: str) -> EmojiDescription | None:
         if not self._descriptions_loaded:
             self.load_descriptions()
-        return self._descriptions.get(name, "")
+        return self._descriptions.get(name)
 
-    def set_description(self, name: str, description: str) -> None:
+    def get_description(self, name: str) -> str:
+        entry = self.get_description_entry(name)
+        return entry.description if entry is not None else ""
+
+    def set_description(
+        self,
+        name: str,
+        description: str,
+        *,
+        tags: tuple[str, ...] | list[str] = (),
+        reaction_ready: bool = True,
+    ) -> None:
         if not self._descriptions_loaded:
             self.load_descriptions()
         cleaned = description.strip()
-        if cleaned:
-            self._descriptions[name] = cleaned
+        if not cleaned:
+            return
+        cleaned_tags = tuple(
+            str(t).strip() for t in tags if isinstance(t, str) and str(t).strip()
+        )[:5]
+        self._descriptions[name] = EmojiDescription(
+            description=cleaned,
+            tags=cleaned_tags,
+            reaction_ready=bool(reaction_ready),
+        )
 
-    def load_descriptions(self) -> dict[str, str]:
-        """説明辞書 JSON を読み込む。未存在・破損時は空辞書として安全に扱う。"""
+    def load_descriptions(self) -> dict[str, EmojiDescription]:
+        """説明辞書 JSON を読み込む（V1 文字列形式と V2 構造化形式の両方に対応）。"""
         path = self._get_descriptions_file()
-        loaded: dict[str, str] = {}
+        loaded: dict[str, EmojiDescription] = {}
         try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 for key, value in data.items():
-                    if isinstance(key, str) and isinstance(value, str):
-                        k = key.strip().strip(":")
+                    if not isinstance(key, str):
+                        continue
+                    k = key.strip().strip(":")
+                    if not k:
+                        continue
+                    if isinstance(value, str):
                         v = value.strip()
-                        if k and v:
-                            loaded[k] = v
+                        if v:
+                            loaded[k] = EmojiDescription(
+                                description=v,
+                                tags=(),
+                                reaction_ready=True,
+                            )
+                    elif isinstance(value, dict):
+                        desc = str(value.get("description") or "").strip()
+                        if not desc:
+                            continue
+                        raw_tags = value.get("tags") or []
+                        tags = (
+                            tuple(
+                                str(t).strip()
+                                for t in raw_tags
+                                if isinstance(t, str) and str(t).strip()
+                            )[:5]
+                            if isinstance(raw_tags, list)
+                            else ()
+                        )
+                        reaction_ready = value.get("reaction_ready", True) is not False
+                        loaded[k] = EmojiDescription(
+                            description=desc,
+                            tags=tags,
+                            reaction_ready=reaction_ready,
+                        )
             else:
                 logger.warning("絵文字説明辞書の形式が不正です（JSONオブジェクトではありません）: %s", path)
         except FileNotFoundError:
@@ -170,13 +244,21 @@ class EmojiCatalog:
         return dict(self._descriptions)
 
     def save_descriptions(self) -> None:
-        """説明辞書 JSON を原子的に保存する。"""
+        """説明辞書 JSON を V2 構造化形式で原子的に保存する。"""
         path = self._get_descriptions_file()
         parent = os.path.dirname(os.path.abspath(path))
         os.makedirs(parent, exist_ok=True)
+        serialized = {
+            name: {
+                "description": entry.description,
+                "tags": list(entry.tags),
+                "reaction_ready": entry.reaction_ready,
+            }
+            for name, entry in self._descriptions.items()
+        }
         tmp_path = f"{path}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(self._descriptions, f, ensure_ascii=False, indent=2, sort_keys=True)
+            json.dump(serialized, f, ensure_ascii=False, indent=2, sort_keys=True)
             f.write("\n")
         os.replace(tmp_path, path)
 
@@ -268,53 +350,159 @@ class EmojiCatalog:
         )
         return sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
 
-    def get_palette_emojis(self) -> list[CustomEmoji]:
-        """許可リスト・許可カテゴリ・説明辞書に基づき、上限件数内のパレット絵文字一覧を返す。"""
+    def _collect_candidate_pool(
+        self,
+    ) -> tuple[list[CustomEmoji], list[CustomEmoji], list[CustomEmoji]]:
+        """(allowlist 優先枠, カテゴリ指定枠, 辞書のみ枠) を重複排除して返す。"""
+        allowlist_items: list[CustomEmoji] = []
+        category_items: list[CustomEmoji] = []
+        dict_only_items: list[CustomEmoji] = []
+        seen: set[str] = set()
+
+        for raw_name in config.CUSTOM_EMOJI_ALLOWLIST:
+            name = raw_name.strip().strip(":")
+            emoji = self._emojis.get(name)
+            if emoji is not None and emoji.name not in seen:
+                seen.add(emoji.name)
+                allowlist_items.append(emoji)
+
+        allowed_categories = set(config.CUSTOM_EMOJI_CATEGORIES)
+        if allowed_categories:
+            for emoji in self._emojis.values():
+                if emoji.name in seen:
+                    continue
+                cat_label = emoji.category if emoji.category else "未分類"
+                if emoji.category in allowed_categories or cat_label in allowed_categories:
+                    seen.add(emoji.name)
+                    category_items.append(emoji)
+
+        for name in self._descriptions:
+            emoji = self._emojis.get(name)
+            if emoji is not None and emoji.name not in seen:
+                seen.add(emoji.name)
+                dict_only_items.append(emoji)
+
+        return allowlist_items, category_items, dict_only_items
+
+    def _score_emoji_for_query(self, emoji: CustomEmoji, query_text: str) -> tuple[int, int]:
+        """文脈テキストとの一致スコアと reaction_ready 優先度（1/0）を返す。"""
+        entry = self._descriptions.get(emoji.name)
+        is_ready = 1 if (entry is None or entry.reaction_ready) else 0
+        if not query_text:
+            return 0, is_ready
+
+        query_lower = query_text.lower()
+        score = 0
+
+        inferred_tags: set[str] = set()
+        for keywords, mapped_tags in _CONTEXT_KEYWORD_TO_TAGS:
+            if any(kw in query_text or kw in query_lower for kw in keywords):
+                inferred_tags.update(mapped_tags)
+
+        if entry is not None:
+            desc_lower = entry.description.lower()
+            for tag in entry.tags:
+                tag_lower = tag.lower()
+                if tag in query_text or tag_lower in query_lower:
+                    score += 5
+                elif tag in inferred_tags:
+                    score += 3
+            if inferred_tags and any(t in entry.description for t in inferred_tags):
+                score += 3
+            if len(query_text) >= 2 and query_lower in desc_lower:
+                score += 2
+
+        if emoji.name.lower() in query_lower:
+            score += 2
+        for alias in emoji.aliases:
+            if len(alias) >= 2 and alias.lower() in query_lower:
+                score += 2
+                break
+
+        return score, is_ready
+
+    def get_palette_emojis(self, query_text: str = "") -> list[CustomEmoji]:
+        """許可リスト・文脈マッチ枠・カテゴリ/定番枠に基づき、上限件数内のパレット絵文字一覧を返す。"""
         if not self._descriptions_loaded:
             self.load_descriptions()
         if not self._emojis:
             return []
 
         max_count = config.CUSTOM_EMOJI_PALETTE_MAX
-        selected: list[CustomEmoji] = []
-        seen: set[str] = set()
+        context_max = min(config.CUSTOM_EMOJI_PALETTE_CONTEXT_MAX, max_count)
+        allowlist_items, category_items, dict_only_items = self._collect_candidate_pool()
+        pool_items = category_items + dict_only_items
 
-        def _add(emoji: CustomEmoji | None) -> None:
-            if emoji is None or emoji.name in seen or len(selected) >= max_count:
+        if not allowlist_items and not pool_items:
+            return []
+
+        selected: list[CustomEmoji] = list(allowlist_items[:max_count])
+        selected_names = {e.name for e in selected}
+
+        if len(selected) >= max_count:
+            return selected
+
+        # 文脈マッチ枠（query_text がある場合、スコア > 0 の上位を最大 context_max 件採用）
+        cleaned_query = (query_text or "").strip()
+        if cleaned_query and pool_items:
+            scored: list[tuple[int, int, int, CustomEmoji]] = []
+            for idx, emoji in enumerate(pool_items):
+                score, is_ready = self._score_emoji_for_query(emoji, cleaned_query)
+                if score > 0:
+                    scored.append((score, is_ready, -idx, emoji))
+            scored.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+            context_room = min(context_max, max_count - len(selected))
+            for _, _, _, emoji in scored[:context_room]:
+                if emoji.name not in selected_names:
+                    selected.append(emoji)
+                    selected_names.add(emoji.name)
+
+        def _fill_from(candidates: list[CustomEmoji], *, sample_when_over: bool) -> None:
+            remaining_slots = max_count - len(selected)
+            if remaining_slots <= 0:
                 return
-            seen.add(emoji.name)
-            selected.append(emoji)
+            unselected = [e for e in candidates if e.name not in selected_names]
+            if not unselected:
+                return
+            ready = [
+                e for e in unselected
+                if (self._descriptions.get(e.name) is None or self._descriptions[e.name].reaction_ready)
+            ]
+            other = [
+                e for e in unselected
+                if (self._descriptions.get(e.name) is not None and not self._descriptions[e.name].reaction_ready)
+            ]
+            for group in (ready, other):
+                remaining_slots = max_count - len(selected)
+                if remaining_slots <= 0 or not group:
+                    continue
+                chosen = (
+                    random.sample(group, remaining_slots)
+                    if (sample_when_over and len(group) > remaining_slots)
+                    else group[:remaining_slots]
+                )
+                for emoji in chosen:
+                    selected.append(emoji)
+                    selected_names.add(emoji.name)
 
-        # 1. 明示的な許可リスト（最優先）
-        for raw_name in config.CUSTOM_EMOJI_ALLOWLIST:
-            name = raw_name.strip().strip(":")
-            _add(self._emojis.get(name))
-
-        # 2. 許可カテゴリ
-        allowed_categories = set(config.CUSTOM_EMOJI_CATEGORIES)
-        if allowed_categories:
-            for emoji in self._emojis.values():
-                cat_label = emoji.category if emoji.category else "未分類"
-                if emoji.category in allowed_categories or cat_label in allowed_categories:
-                    _add(emoji)
-
-        # 3. 説明辞書に手動またはスキャン済みで登録されている自鯖実在絵文字
-        for name in self._descriptions:
-            _add(self._emojis.get(name))
+        # カテゴリ明示指定分を優先しつつ、大規模な辞書のみ枠はサンプリングでバランスよく補完
+        _fill_from(category_items, sample_when_over=bool(cleaned_query))
+        _fill_from(dict_only_items, sample_when_over=True)
 
         return selected
 
-    def build_reaction_palette_text(self) -> str:
+    def build_reaction_palette_text(self, query_text: str = "") -> str:
         """LLM システムプロンプトへ渡すリアクション用絵文字パレットテキストを組み立てる。"""
-        palette = self.get_palette_emojis()
+        palette = self.get_palette_emojis(query_text=query_text)
         if not palette:
             return ""
 
         lines: list[str] = []
         for emoji in palette:
-            desc = self._descriptions.get(emoji.name, "")
-            if desc:
-                lines.append(f"- :{emoji.name}: — {desc}")
+            entry = self._descriptions.get(emoji.name)
+            if entry is not None:
+                tag_suffix = f" [{', '.join(entry.tags)}]" if entry.tags else ""
+                lines.append(f"- :{emoji.name}: — {entry.description}{tag_suffix}")
             elif emoji.aliases:
                 aliases_str = ", ".join(emoji.aliases[:5])
                 lines.append(f"- :{emoji.name}: (別名: {aliases_str})")
@@ -383,7 +571,8 @@ class EmojiCatalog:
                 image_urls.append(url)
                 has_image = True
 
-            desc = "" if host else self._descriptions.get(name, "")
+            entry = None if host else self._descriptions.get(name)
+            desc = entry.description if entry is not None else ""
             aliases = catalog_entry.aliases if catalog_entry is not None else ()
             metadata.append(
                 {
