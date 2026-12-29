@@ -702,6 +702,45 @@ async def test_autonomous_web_search_retries_once_on_empty_content(store):
     assert result["used_web_search"] is True
 
 
+async def test_emoji_context_not_saved_to_memory_and_retries_without_image_on_400(store):
+    chat = mock.AsyncMock(
+        side_effect=[
+            {"action": "reply", "reaction": "⚠️", "reply": "何かがおかしいかも…", "reason": "status_400"},
+            {"action": "reply", "reaction": ":blob_03:", "reply": "ふとんねこかわいいね", "reason": "recovered"},
+        ]
+    )
+    update = mock.AsyncMock()
+
+    with mock.patch.object(llm, "PROFILE_UPDATE_DELAY", 0.01), \
+         mock.patch.object(llm.openrouter, "chat_with_history", chat), \
+         mock.patch.object(llm, "_update_user_profile_in_background", update):
+        result = await llm.run_llm(
+            "user-1",
+            "みー",
+            ":blob_03:",
+            is_reply=False,
+            store=store,
+            image_urls=["https://cdn.example/blob_03.gif"],
+            audience=Audience("public"),
+            emoji_context="絵文字秘密説明: 布団の猫",
+            reaction_emoji_palette="- :blob_03: — 布団にくるまる猫",
+            image_retry_on_error=True,
+        )
+        await asyncio.sleep(0.04)
+
+    assert chat.await_count == 2
+    assert chat.await_args_list[0].kwargs["image_urls"] == ["https://cdn.example/blob_03.gif"]
+    assert chat.await_args_list[1].kwargs["image_urls"] is None
+    assert chat.await_args_list[1].kwargs["emoji_context"] == "絵文字秘密説明: 布団の猫"
+    assert result["reply"] == "ふとんねこかわいいね"
+
+    # 絵文字補助コンテキスト・パレットは履歴やプロフィール分析に混入しない
+    assert all("絵文字秘密説明" not in m["content"] for m in llm.user_memories["user-1"])
+    update.assert_awaited_once()
+    analyzed = update.await_args.args[2]
+    assert all("絵文字秘密説明" not in m["content"] for m in analyzed)
+
+
 async def test_autonomous_web_search_enforces_max_steps_and_disables_further_search(store):
     chat = mock.AsyncMock(
         side_effect=[

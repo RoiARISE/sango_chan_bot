@@ -292,6 +292,9 @@ async def run_llm(
     reply_context: str = "",
     user_intro_context: str = "",
     web_search_context: str = "",
+    emoji_context: str = "",
+    reaction_emoji_palette: str = "",
+    image_retry_on_error: bool = False,
     web_search_executor: Callable[[str, str | None, str], Awaitable[tuple[str, bool]]] | None = None,
     web_search_hint: str = "",
     max_search_steps: int | None = None,
@@ -384,6 +387,8 @@ async def run_llm(
 
             search_steps_used = 0
             empty_retried = False
+            image_retried = False
+            current_image_urls = image_urls
             max_steps = (
                 config.WEB_SEARCH_MAX_STEPS
                 if max_search_steps is None
@@ -399,13 +404,17 @@ async def run_llm(
                 call_kwargs: dict = {
                     "user_profile": user_profile,
                     "intimacy": intimacy,
-                    "image_urls": image_urls if search_steps_used == 0 else None,
+                    "image_urls": current_image_urls if search_steps_used == 0 else None,
                     "convo_context": convo_context,
                     "intent_hint": intent_hint,
                     "reply_context": reply_context,
                     "user_intro_context": user_intro_context,
                     "web_search_context": combined_search_context,
                 }
+                if emoji_context:
+                    call_kwargs["emoji_context"] = emoji_context
+                if reaction_emoji_palette:
+                    call_kwargs["reaction_emoji_palette"] = reaction_emoji_palette
                 if web_search_executor is not None or search_steps_used > 0:
                     call_kwargs.update(
                         allow_web_search=allow_search_now,
@@ -418,6 +427,23 @@ async def run_llm(
                     messages_for_llm,
                     **call_kwargs,
                 )
+
+                reason_str = str(result.get("reason") or "")
+                if (
+                    image_retry_on_error
+                    and not image_retried
+                    and current_image_urls
+                    and search_steps_used == 0
+                    and (reason_str == "empty_content" or reason_str.startswith("status_4"))
+                ):
+                    image_retried = True
+                    current_image_urls = None
+                    logger.warning(
+                        "[%s] 絵文字画像付きLLM呼び出しが失敗(%s)したため、テキストのみで1回リトライします",
+                        user_name,
+                        reason_str,
+                    )
+                    continue
 
                 if (
                     result.get("action") == "search"

@@ -247,6 +247,8 @@ async def chat_with_history(
     reply_context: str = "",
     user_intro_context: str = "",
     web_search_context: str = "",
+    emoji_context: str = "",
+    reaction_emoji_palette: str = "",
     allow_web_search: bool = False,
     web_search_hint: str = "",
     search_steps_remaining: int = 0,
@@ -345,6 +347,19 @@ async def chat_with_history(
             f"- {intent_hint}\n"
             '- この意図が示されているため、必ず action は "reply" にしてください。'
             "react や none は選ばないでください。"
+        )
+
+    if emoji_context:
+        system_content += f"\n\n# 受信したカスタム絵文字の参考情報\n{emoji_context}"
+
+    if reaction_emoji_palette:
+        system_content += (
+            "\n\n# リアクションに使える自鯖カスタム絵文字パレット\n"
+            "JSON の reaction フィールドには、通常の Unicode 絵文字に加えて以下の自鯖カスタム絵文字（`:emoji_name:` 形式）も使えます。\n"
+            "・会話の雰囲気に自然に合うものがあるときだけ選んでください（毎回無理に使う必要はありません）。\n"
+            "・以下の一覧にない `:emoji_name:` は絶対に作らないでください。\n"
+            "・返信本文（reply）にはカスタム絵文字を入れず、リアクションのみに使ってください。\n"
+            f"{reaction_emoji_palette}"
         )
 
     # 履歴をコピー（マルチモーダル化が元の履歴オブジェクトに影響しないようにする）
@@ -652,3 +667,73 @@ async def generate_timeline_monologue(snippets: list[str]) -> dict:
         logger.error("タイムライン独り言生成用のLLMレスポンスパースエラー", exc_info=True)
 
     return {"should_post": False, "text": "", "reason": "parse_error"}
+
+
+async def describe_custom_emoji(
+    name: str,
+    image_url: str,
+    *,
+    category: str = "",
+    aliases: tuple[str, ...] = (),
+) -> str:
+    """カスタム絵文字の画像1枚から、見た目と使いどころの短い日本語1行説明を生成する。"""
+    if not config.LLM_ENABLE or not image_url:
+        return ""
+
+    hints = [f"絵文字名: :{name}:"]
+    if category:
+        hints.append(f"カテゴリ: {category}")
+    if aliases:
+        hints.append(f"参考別名: {', '.join(aliases[:5])}")
+
+    prompt = (
+        "添付されたカスタム絵文字の見た目・表情・描かれている文字・どんな場面のリアクションに合うかを、"
+        "日本語 1 行（40 文字以内）で簡潔に説明してください。\n"
+        "絵文字名や別名と実際の絵柄が一致しない場合もあるため、必ず画像そのものの見た目を優先して説明してください。\n"
+        "余計な前置きや箇条書き記号・引用符は付けず、説明文のみを出力してください。\n"
+        + " / ".join(hints)
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": prompt},
+                {"type": "image_url", "image_url": {"url": image_url}},
+            ],
+        }
+    ]
+
+    async with httpx.AsyncClient() as client:
+        try:
+            response = await client.post(
+                url=f"{config.LLM_ENDPOINT}/chat/completions",
+                headers=_get_auth_headers(),
+                json=_build_chat_payload(messages),
+                timeout=config.LLM_TIMEOUT,
+            )
+        except Exception:
+            logger.warning("カスタム絵文字説明生成のLLM通信エラー: name=%s", name, exc_info=True)
+            return ""
+
+    if not response.is_success:
+        logger.warning(
+            "カスタム絵文字説明生成のLLMエラーレスポンス: name=%s, status=%s",
+            name,
+            response.status_code,
+        )
+        return ""
+
+    try:
+        body = response.json()
+        choices = body.get("choices")
+        if choices and isinstance(choices, list):
+            content = choices[0].get("message", {}).get("content")
+            if isinstance(content, str):
+                cleaned = " ".join(content.strip().splitlines()).strip().strip("「」\"'")
+                if len(cleaned) > 60:
+                    cleaned = cleaned[:60] + "…"
+                return cleaned
+    except Exception:
+        logger.warning("カスタム絵文字説明生成のレスポンスパースエラー: name=%s", name, exc_info=True)
+
+    return ""
