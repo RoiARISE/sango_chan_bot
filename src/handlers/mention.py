@@ -148,15 +148,6 @@ class MentionHandler:
         # Web検索コスト保護用のレートリミッタ
         self._web_search_limiter = web_search.WebSearchRateLimiter()
 
-    @staticmethod
-    def _reply_audience_kwargs(note: dict) -> dict:
-        """直接 notes_create する経路でも followers の聴衆を狭める。"""
-        visibility, forced = utils.reply_audience(note)
-        params: dict = {"visibility": visibility}
-        if forced is not None:
-            params["visible_user_ids"] = forced
-        return params
-
     def _get_reply_kwargs(self, note: dict, text: str, **kwargs) -> dict:
         return self._note_poster.build_reply_params(note, text, **kwargs)
 
@@ -477,11 +468,10 @@ class MentionHandler:
                 raise Exception(speed_result)
 
             if vis == "public":
-                await asyncio.to_thread(
-                    self._msk.notes_create,
+                await self._note_poster.renote(
+                    note,
                     text=speed_result,
-                    renote_id=note["id"],
-                    **self._reply_audience_kwargs(note)
+                    truncate=False,
                 )
             else:
                 await self._note_poster.reply(
