@@ -47,6 +47,17 @@ def _sanitize_nicknames(conn: sqlite3.Connection) -> None:
             )
 
 
+def _add_display_name_column(conn: sqlite3.Connection) -> None:
+    """users テーブルに Misskey 表示名キャッシュ用の display_name カラムを追加する（冪等）。"""
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(users)").fetchall()
+    }
+    if "display_name" not in columns:
+        conn.execute(
+            "ALTER TABLE users ADD COLUMN display_name TEXT NOT NULL DEFAULT ''"
+        )
+
+
 def _coerce_intimacy(value: object) -> int:
     try:
         return _clamp_intimacy(int(value))  # type: ignore[arg-type]
@@ -116,6 +127,7 @@ class UserStore:
             Migration(1, "create_users_table", _create_users_table),
             Migration(2, "import_legacy_json", self._import_legacy_json),
             Migration(3, "sanitize_nicknames", _sanitize_nicknames),
+            Migration(4, "add_display_name_column", _add_display_name_column),
         ]
 
     def _read_legacy_json(self) -> dict | None:
@@ -208,6 +220,7 @@ class UserStore:
         return {
             "username": row["username"],
             "nickname": row["nickname"],
+            "display_name": row["display_name"],
             "description": row["description"],
             "intimacy": row["intimacy"],
             "last_intimacy_increment_date": row["last_intimacy_increment_date"],
@@ -217,7 +230,7 @@ class UserStore:
         with self._lock:
             row = self._require_conn().execute(
                 """
-                SELECT username, nickname, description, intimacy,
+                SELECT username, nickname, display_name, description, intimacy,
                        last_intimacy_increment_date
                 FROM users WHERE id = ?
                 """,
@@ -232,14 +245,77 @@ class UserStore:
             ).fetchall()
         return [row["id"] for row in rows]
 
-    def ensure_user(self, user_id: str, username: str) -> None:
+    def ensure_user(self, user_id: str, username: str, display_name: str = "") -> None:
         with self._lock:
             conn = self._require_conn()
             with conn:
                 conn.execute(
-                    "INSERT OR IGNORE INTO users (id, username) VALUES (?, ?)",
-                    (user_id, username),
+                    "INSERT OR IGNORE INTO users (id, username, display_name) VALUES (?, ?, ?)",
+                    (user_id, username, display_name or ""),
                 )
+
+    def update_display_name(self, user_id: str, display_name: str) -> None:
+        if not display_name:
+            return
+        with self._lock:
+            conn = self._require_conn()
+            with conn:
+                conn.execute(
+                    "UPDATE users SET display_name = ? WHERE id = ?",
+                    (display_name, user_id),
+                )
+
+    def find_users_by_query(self, query: str) -> list[dict]:
+        """名前クエリからユーザー候補を優先順（username > display_name > nickname）で検索する。
+
+        一致が無ければ末尾の敬称を1回除去して再照合する。
+        同一優先順位で複数人一致した場合は誤特定を防ぐため全件返す。
+        """
+        normalized = query.strip().strip("「」『』\"'‘’“”")
+        normalized = normalized.strip()
+        if not normalized:
+            return []
+
+        def _search_exact(term: str) -> list[dict]:
+            with self._lock:
+                conn = self._require_conn()
+                for col in ("username", "display_name", "nickname"):
+                    rows = conn.execute(
+                        f"""
+                        SELECT id, username, nickname, display_name, description
+                        FROM users
+                        WHERE {col} != '' AND LOWER({col}) = LOWER(?)
+                        ORDER BY rowid
+                        """,
+                        (term,),
+                    ).fetchall()
+                    if rows:
+                        return [
+                            {
+                                "id": row["id"],
+                                "username": row["username"],
+                                "nickname": row["nickname"],
+                                "display_name": row["display_name"],
+                                "description": row["description"],
+                            }
+                            for row in rows
+                        ]
+            return []
+
+        matches = _search_exact(normalized)
+        if matches:
+            return matches
+
+        for suffix in ("さん", "ちゃん", "くん", "氏", "殿", "様"):
+            if normalized.endswith(suffix):
+                stripped = normalized[: -len(suffix)].strip()
+                if stripped:
+                    matches = _search_exact(stripped)
+                    if matches:
+                        return matches
+                break
+
+        return []
 
     def set_nickname(self, user_id: str, nickname: str, username: str = "") -> None:
         with self._lock:
@@ -376,14 +452,20 @@ class UserStore:
                     with conn:
                         for item in followings:
                             user = item["followee"]
+                            display_name = user.get("name") or ""
                             cursor = conn.execute(
                                 """
-                                INSERT OR IGNORE INTO users (id, username)
-                                VALUES (?, ?)
+                                INSERT OR IGNORE INTO users (id, username, display_name)
+                                VALUES (?, ?, ?)
                                 """,
-                                (user["id"], user["username"]),
+                                (user["id"], user["username"], display_name),
                             )
                             added_count += cursor.rowcount
+                            if cursor.rowcount == 0 and display_name:
+                                conn.execute(
+                                    "UPDATE users SET display_name = ? WHERE id = ?",
+                                    (display_name, user["id"]),
+                                )
 
                 until_id = followings[-1]["followee"]["id"]
                 if len(followings) < 100:

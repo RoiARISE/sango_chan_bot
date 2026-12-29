@@ -19,6 +19,68 @@ MAX_REPLY_CONTEXT_DEPTH = 5
 MAX_REPLY_CONTEXT_CHARS_PER_NOTE = 300
 NOBOT_CACHE_TTL = 600.0
 
+# FF内ユーザー紹介のコンテキスト上限・安全定数
+MAX_USER_INTRO_QUERY_LENGTH = 40
+MAX_USER_INTRO_BIO_CHARS = 500
+MAX_USER_INTRO_DESC_CHARS = 500
+MAX_USER_INTRO_PINNED_NOTES = 3
+MAX_USER_INTRO_PINNED_NOTE_CHARS = 250
+
+_MENTION_TOKEN_RE = re.compile(r"@([A-Za-z0-9_]+)(?:@([A-Za-z0-9.-]+))?")
+_USER_INTRO_SELF_TERMS = frozenset({
+    "わたし", "私", "あたし", "おれ", "俺", "ぼく", "僕", "自分",
+})
+_USER_INTRO_EXCLUDED_TERMS = frozenset({
+    "さんご", "さんごちゃん", "あなた", "きみ", "君", "お前", "おまえ",
+    "これ", "それ", "あれ", "ここ", "そこ", "あそこ",
+    "今日", "明日", "昨日", "天気", "機能", "できること",
+    "何", "なに", "なん", "だれ", "誰",
+})
+_USER_INTRO_HONORIFICS = ("さん", "ちゃん", "くん", "氏", "殿", "様")
+_USER_INTRO_PATTERNS = (
+    (
+        re.compile(
+            r"(?:^|[\s、。！？!?])(?P<target>[^\s、。！？!?]+(?:[ \t]+[^\s、。！？!?]+)?)"
+            r"\s*(?:って|とは)\s*(?:どんな人|どういう人|だれ|誰|何者)"
+        ),
+        True,
+    ),
+    (
+        re.compile(
+            r"(?:^|[\s、。！？!?])(?P<target>[^\s、。！？!?]+(?:[ \t]+[^\s、。！？!?]+)?)"
+            r"\s*(?:のこと|について)\s*(?:教えて|おしえて|知ってる|しってる|紹介して)"
+        ),
+        False,
+    ),
+    (
+        re.compile(
+            r"(?:^|[\s、。！？!?])(?P<target>[^\s、。！？!?]+(?:[ \t]+[^\s、。！？!?]+)?)"
+            r"\s*(?:を紹介して|って知ってる)"
+        ),
+        False,
+    ),
+)
+_USER_INTRO_NOT_FOUND_CONTEXT = (
+    "状態: 対象ユーザーは紹介できません（知らない相手として扱ってください）。\n"
+    "フォロー関係や設定などの理由は一切推測・言及せず、"
+    "「その人のことはよく知らないんだ」「あんまり知らないかも……」のようにさんごらしく素直に返してください。"
+)
+_USER_INTRO_AMBIGUOUS_CONTEXT = (
+    "状態: 同じ名前の候補が複数人いるため特定できませんでした。\n"
+    "誰のことか「@」付きのユーザーIDなどで教えてほしい旨をさんごらしく返してください。"
+)
+
+
+def _sanitize_mentions(text: str) -> str:
+    """返信や参考テキストに含まれる @ を無害化し、意図しないメンション通知を防ぐ。"""
+    return re.sub(r"@(?!\u200b)", "@\u200b", text)
+
+
+def _truncate_text(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + "…"
+
 
 import misskey.exceptions
 
@@ -44,12 +106,14 @@ class MentionHandler:
         msk: Misskey,
         store: UserStore,
         admin_id: str | None,
-        cleanup_callback: Callable[[], Awaitable[tuple[int, int]]] | None = None
+        cleanup_callback: Callable[[], Awaitable[tuple[int, int]]] | None = None,
+        my_username: str | None = None,
     ):
         self._msk = msk
         self._store = store
         self._admin_id = admin_id
         self._cleanup_callback = cleanup_callback
+        self._my_username = (my_username or "").lstrip("@").strip().lower()
         self._todo_stop_events: dict[str, asyncio.Event] = {}
         # 同時実行数の確認と登録を競合させない
         self._todo_lock = asyncio.Lock()
@@ -143,6 +207,10 @@ class MentionHandler:
                 logger.error("ユーザー関係性の取得に失敗したため処理を中断します: %s", user_id, exc_info=True)
                 return
 
+        # 表示名キャッシュを最新化（既存レコードがある場合のみ更新）
+        if user.get("name"):
+            self._store.update_display_name(user_id, str(user["name"]))
+
         # Todoリマインダー完了チェック（「やった」返信で停止）
         reply_id = note.get("replyId")
         if "やった" in text and reply_id and reply_id in self._todo_stop_events:
@@ -219,7 +287,7 @@ class MentionHandler:
 
         try:
             await asyncio.to_thread(self._msk.following_create, user_id=user_id)
-            self._store.ensure_user(user_id, user.get("username", ""))
+            self._store.ensure_user(user_id, user.get("username", ""), user.get("name") or "")
             logger.info("JSONに %s さんを登録しました", user.get("username"))
 
             name = self._store.get_display_name(user_id, user)
@@ -772,6 +840,220 @@ class MentionHandler:
 
         return "\n".join(lines), parent_images, parent_sensitive
 
+    def _strip_bot_mention(self, text: str) -> str:
+        """本文から +LLM と Bot 自身への呼び出しメンションを取り除く。"""
+        cleaned = re.sub(r"\+LLM", "", text).strip()
+        if self._my_username:
+            bot_mention_re = re.compile(
+                rf"(?<![A-Za-z0-9_])@{re.escape(self._my_username)}(?:@[A-Za-z0-9.-]+)?\b",
+                re.IGNORECASE,
+            )
+            return bot_mention_re.sub("", cleaned).strip()
+
+        # my_username が未設定の場合（主にテスト）、先頭の呼び出しメンションだけを状況に応じて除外
+        leading = re.match(r"^\s*(@[A-Za-z0-9_]+(?:@[A-Za-z0-9.-]+)?)\s+", cleaned)
+        if leading:
+            rest = cleaned[leading.end():]
+            # 先頭メンションを除いた残り自体が紹介パターンに一致するなら、先頭は Bot 宛てとみなす
+            if any(p.search(rest) for p, _ in _USER_INTRO_PATTERNS):
+                return rest.strip()
+        return cleaned
+
+    def _extract_user_intro_query(self, text: str) -> dict | None:
+        """自然な言い回しから FF ユーザー紹介クエリを抽出する。該当しなければ None。"""
+        body = self._strip_bot_mention(text)
+        if not body:
+            return None
+
+        raw_target: str | None = None
+        explicit_person = False
+        for pattern, is_person_pattern in _USER_INTRO_PATTERNS:
+            match = pattern.search(body)
+            if match:
+                raw_target = match.group("target")
+                explicit_person = is_person_pattern
+                break
+
+        if not raw_target:
+            return None
+
+        target = raw_target.strip().strip("「」『』\"'‘’“”").strip()
+        if not target or len(target) > MAX_USER_INTRO_QUERY_LENGTH:
+            return None
+
+        # @username または @username@host 形式
+        mention_match = _MENTION_TOKEN_RE.fullmatch(target)
+        if mention_match:
+            username, host = mention_match.group(1), mention_match.group(2)
+            if self._my_username and username.lower() == self._my_username:
+                return None
+            return {"kind": "mention", "username": username, "host": host}
+
+        # 末尾に敬称が付いた @username（例: @bobさん）にも対応
+        for suffix in _USER_INTRO_HONORIFICS:
+            if target.endswith(suffix):
+                without_suffix = target[: -len(suffix)].strip()
+                m_suffix = _MENTION_TOKEN_RE.fullmatch(without_suffix)
+                if m_suffix:
+                    username, host = m_suffix.group(1), m_suffix.group(2)
+                    if self._my_username and username.lower() == self._my_username:
+                        return None
+                    return {"kind": "mention", "username": username, "host": host}
+                break
+
+        base = target
+        for suffix in _USER_INTRO_HONORIFICS:
+            if base.endswith(suffix) and len(base) > len(suffix):
+                base = base[: -len(suffix)].strip()
+                break
+
+        if target in _USER_INTRO_SELF_TERMS or base in _USER_INTRO_SELF_TERMS:
+            return {"kind": "self"}
+
+        if target in _USER_INTRO_EXCLUDED_TERMS or base in _USER_INTRO_EXCLUDED_TERMS:
+            return None
+
+        return {"kind": "name", "query": target, "explicit_person": explicit_person}
+
+    @staticmethod
+    def _extract_safe_pinned_notes(profile: dict, target_id: str) -> list[str]:
+        """users_show レスポンスの pinnedNotes から安全な公開・非CW・非センシティブ単独投稿のみ抽出する。"""
+        pinned_notes = profile.get("pinnedNotes")
+        if not isinstance(pinned_notes, list):
+            return []
+
+        results: list[str] = []
+        for pnote in pinned_notes:
+            if not isinstance(pnote, dict):
+                continue
+
+            vis = pnote.get("visibility")
+            if not isinstance(vis, str) or vis.lower() != "public":
+                continue
+
+            if pnote.get("cw"):
+                continue
+
+            if pnote.get("isSensitive"):
+                continue
+
+            files = pnote.get("files") or []
+            if isinstance(files, list) and any(
+                isinstance(f, dict) and f.get("isSensitive") for f in files
+            ):
+                continue
+
+            if pnote.get("replyId") or pnote.get("renoteId"):
+                continue
+
+            pnote_uid = pnote.get("userId") or (
+                pnote.get("user").get("id") if isinstance(pnote.get("user"), dict) else None
+            )
+            if pnote_uid and pnote_uid != target_id:
+                continue
+
+            body = (pnote.get("text") or "").strip()
+            if not body:
+                continue
+
+            safe_body = _sanitize_mentions(_truncate_text(body, MAX_USER_INTRO_PINNED_NOTE_CHARS))
+            results.append(safe_body)
+            if len(results) >= MAX_USER_INTRO_PINNED_NOTES:
+                break
+
+        return results
+
+    async def _resolve_user_intro_context(self, note: dict) -> str:
+        """FF内ユーザー紹介の質問を検知・検証し、単発の LLM 参考コンテキストを返す。"""
+        if not config.FF_USER_INTRO_ENABLE or not config.LLM_ENABLE:
+            return ""
+
+        query = self._extract_user_intro_query(note.get("text") or "")
+        if query is None:
+            return ""
+
+        my_id = getattr(self._store, "_my_id", None)
+        caller_id = note["user"]["id"]
+        profile: dict | None = None
+
+        try:
+            if query["kind"] == "self":
+                fetched = await asyncio.to_thread(self._msk.users_show, user_id=caller_id)
+                profile = fetched if isinstance(fetched, dict) else None
+            elif query["kind"] == "mention":
+                kwargs: dict = {"username": query["username"]}
+                if query.get("host"):
+                    kwargs["host"] = query["host"]
+                fetched = await asyncio.to_thread(self._msk.users_show, **kwargs)
+                profile = fetched if isinstance(fetched, dict) else None
+            else:
+                candidates = self._store.find_users_by_query(query["query"])
+                if not candidates:
+                    if query.get("explicit_person"):
+                        return _USER_INTRO_NOT_FOUND_CONTEXT
+                    return ""
+                if len(candidates) > 1:
+                    return _USER_INTRO_AMBIGUOUS_CONTEXT
+                fetched = await asyncio.to_thread(
+                    self._msk.users_show, user_id=candidates[0]["id"]
+                )
+                profile = fetched if isinstance(fetched, dict) else None
+        except Exception:
+            logger.warning("FFユーザー紹介のプロフィール取得に失敗しました（fail-closed）", exc_info=True)
+            return _USER_INTRO_NOT_FOUND_CONTEXT
+
+        if not profile:
+            return _USER_INTRO_NOT_FOUND_CONTEXT
+
+        target_id = profile.get("id")
+        if not target_id:
+            return _USER_INTRO_NOT_FOUND_CONTEXT
+
+        # Bot 自身への質問は通常会話・自己紹介に委ねる
+        if my_id and target_id == my_id:
+            return ""
+
+        is_self = target_id == caller_id
+        if not is_self:
+            is_mutual = (
+                profile.get("isFollowing") is True and profile.get("isFollowed") is True
+            )
+            if not is_mutual:
+                return _USER_INTRO_NOT_FOUND_CONTEXT
+            if utils.has_nobot_tag(profile.get("description")):
+                return _USER_INTRO_NOT_FOUND_CONTEXT
+
+        public_name = utils.sanitize_nickname(
+            str(profile.get("name") or profile.get("username") or "")
+        )
+        bio_raw = (profile.get("description") or "").strip()
+        bio = (
+            _sanitize_mentions(_truncate_text(bio_raw, MAX_USER_INTRO_BIO_CHARS))
+            if bio_raw
+            else "（未記載）"
+        )
+        stored_desc_raw = (self._store.get_profile(target_id) or "").strip()
+        stored_desc = (
+            _sanitize_mentions(_truncate_text(stored_desc_raw, MAX_USER_INTRO_DESC_CHARS))
+            if stored_desc_raw
+            else "（まだあまり話したことがない）"
+        )
+        pinned_notes = self._extract_safe_pinned_notes(profile, target_id)
+
+        target_label = "質問者本人" if is_self else "FF内の別ユーザー"
+        lines = [
+            f"対象種別: {target_label}",
+            f"公開表示名: {public_name}",
+            f"Misskeyプロフィール(bio): {bio}",
+            f"さんごが公開会話から把握している特徴: {stored_desc}",
+        ]
+        if pinned_notes:
+            lines.append("公開ピン留めノート:")
+            for ptext in pinned_notes:
+                lines.append(f"- {ptext}")
+
+        return "\n".join(lines)
+
     async def _handle_intent(
         self,
         note: dict,
@@ -844,6 +1126,11 @@ class MentionHandler:
                     image_urls = parent_images
                     has_sensitive = parent_sensitive
 
+            # FF内ユーザー紹介の単発参考コンテキストを解決（既存インテント時は無効）
+            user_intro_context = ""
+            if not intent_hint:
+                user_intro_context = await self._resolve_user_intro_context(note)
+
             # 画像URLはローカルで取得せず、検証したうえでAPIにそのまま渡す
             validated_image_urls = None
             if image_urls and config.LLM_ENABLE:
@@ -860,6 +1147,7 @@ class MentionHandler:
                 intent_hint=intent_hint or "",
                 audience=audience,
                 reply_context=reply_context,
+                user_intro_context=user_intro_context,
             )
 
             action = result.get("action", "reply")
@@ -899,6 +1187,8 @@ class MentionHandler:
 
             else:
                 # 通常返信 (action == "reply")
+                if user_intro_context and reply_text:
+                    reply_text = _sanitize_mentions(reply_text)
                 if reaction:
                     try:
                         await asyncio.to_thread(self._msk.notes_reactions_create, note_id=note["id"], reaction=reaction)

@@ -532,3 +532,32 @@ async def test_reply_context_is_passed_without_polluting_history_or_profile(stor
     update.assert_awaited_once()
     analyzed_history = update.await_args.args[2]
     assert all("アリス" not in m["content"] for m in analyzed_history)
+
+
+async def test_user_intro_context_is_passed_without_polluting_history_or_profile(store):
+    chat = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "紅茶が好きな人だよ", "reason": "intro"}
+    )
+    update = mock.AsyncMock()
+    intro_ctx = "対象種別: FF内の別ユーザー\n公開表示名: アリス\nMisskeyプロフィール(bio): 紅茶派"
+
+    with mock.patch.object(llm, "PROFILE_UPDATE_DELAY", 0.01), \
+         mock.patch.object(llm.openrouter, "chat_with_history", chat), \
+         mock.patch.object(llm, "_update_user_profile_in_background", update):
+        await llm.run_llm(
+            "user-1",
+            "みー",
+            "アリスさんってどんな人？",
+            is_reply=False,
+            store=store,
+            audience=Audience("public"),
+            user_intro_context=intro_ctx,
+        )
+        await asyncio.sleep(0.04)
+
+    assert chat.await_args.kwargs["user_intro_context"] == intro_ctx
+    assert all(intro_ctx not in m["content"] for m in llm.user_memories["user-1"])
+    assert all("紅茶派" not in m["content"] for m in llm.user_memories["user-1"])
+    update.assert_awaited_once()
+    analyzed_history = update.await_args.args[2]
+    assert all("紅茶派" not in m["content"] for m in analyzed_history)

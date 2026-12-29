@@ -212,6 +212,7 @@ async def chat_with_history(
     convo_context: str = "",
     intent_hint: str = "",
     reply_context: str = "",
+    user_intro_context: str = "",
 ) -> dict:
     if not config.LLM_ENABLE:
         # LLM機能無効時の発言
@@ -243,6 +244,17 @@ async def chat_with_history(
             "今回のメッセージは以下の公開ノートへのリプライとして送られました。"
             "文脈の参考として踏まえて返事してください。\n"
             f"{reply_context}"
+        )
+
+    if user_intro_context:
+        system_content += (
+            "\n\n# 紹介を求められたユーザーに関する参考情報\n"
+            "以下の情報のみを材料に、さんごの口調で自然に返答してください。"
+            "情報が少ない場合は無理に創作や推測をせず、知っている範囲だけ伝えてください。\n"
+            "親密度や非公開の話題には触れず、返信本文に「@」メンションを含めないでください。\n"
+            '- この質問に答えるため、必ず action は "reply" にしてください。'
+            "react や none は選ばないでください。\n"
+            f"{user_intro_context}"
         )
 
     if intent_hint:

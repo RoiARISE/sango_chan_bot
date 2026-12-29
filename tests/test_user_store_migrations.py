@@ -41,7 +41,7 @@ def test_load_creates_schema_and_records_migrations(tmp_path):
         ]
 
     assert {"users", "schema_migrations"} <= tables
-    assert versions == [1, 2, 3]
+    assert versions == [1, 2, 3, 4]
 
 
 def test_load_imports_legacy_json_and_marks_it_migrated(tmp_path):
@@ -71,6 +71,7 @@ def test_load_imports_legacy_json_and_marks_it_migrated(tmp_path):
     assert store.get("user-1") == {
         "username": "user_1",
         "nickname": "みー",
+        "display_name": "",
         "description": "チョコ好き",
         "intimacy": 12,
         "last_intimacy_increment_date": "2026-01-01",
