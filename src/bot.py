@@ -8,6 +8,7 @@ from misskey import Misskey
 
 from . import clock, config, responses
 from .handlers import FollowHandler, MentionHandler, TimelineHandler
+from .services.note_poster import NotePoster
 from .stores.user_store import UserStore
 
 logger = logging.getLogger(__name__)
@@ -27,6 +28,7 @@ class MyBot:
         me = self.msk.i()
         self.my_id = me["id"]
         self.my_username = me.get("username") or ""
+        self.note_poster = NotePoster(msk, my_id=self.my_id)
 
         self._store = UserStore(
             config.USER_DB_FILE,
@@ -51,10 +53,7 @@ class MyBot:
     async def main_task(self):
         """ボットを起動し、WebSocketに接続する"""
         try:
-            await asyncio.to_thread(
-                self.msk.notes_create,
-                text="うーん、うとうとしちゃってたみたい……？"
-            )
+            await self.note_poster.standalone("うーん、うとうとしちゃってたみたい……？")
         except Exception:
             logger.error("起動ノートの投稿に失敗", exc_info=True)
 
@@ -112,7 +111,7 @@ class MyBot:
             hour = next_hour.hour
             if hour in responses.SIGNALS:
                 try:
-                    await asyncio.to_thread(self.msk.notes_create, text=responses.SIGNALS[hour])
+                    await self.note_poster.standalone(responses.SIGNALS[hour])
                     logger.info("時報投稿: %d時", hour)
                 except Exception:
                     logger.error("時報投稿に失敗", exc_info=True)

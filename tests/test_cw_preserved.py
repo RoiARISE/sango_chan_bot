@@ -38,3 +38,19 @@ async def test_reply_without_cw_stays_without_cw(handler, msk):
     created = msk.created_notes()
     assert created, "bot did not reply"
     assert "cw" not in created[0], f"unexpected cw: params={created[0]!r}"
+
+
+async def test_direct_reply_route_keeps_the_content_warning(handler, msk):
+    msk.relation = {"isFollowed": True, "isFollowing": True}
+    cw_note = fakes.note(
+        nid="cw-direct",
+        user_id="user-1",
+        text="@bot フォローして",
+        cw="ネタバレを含みます",
+    )
+
+    await handler._handle_follow_request(cw_note)
+
+    created = msk.created_notes()
+    assert created, "bot did not reply"
+    assert created[0].get("cw") == "ネタバレを含みます"

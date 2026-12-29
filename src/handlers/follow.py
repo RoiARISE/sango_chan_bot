@@ -1,8 +1,8 @@
-import asyncio
 import logging
 
 from misskey import Misskey
 
+from ..services.note_poster import NotePoster
 from ..stores.user_store import UserStore
 from ..utils import create_mention_string
 
@@ -13,12 +13,12 @@ class FollowHandler:
     def __init__(self, msk: Misskey, store: UserStore):
         self._msk = msk
         self._store = store
+        self._note_poster = NotePoster(msk, my_id=getattr(store, "_my_id", None))
 
     async def handle(self, user: dict) -> None:
         """フォローされたときの処理"""
         mention = create_mention_string(user)
-        await asyncio.to_thread(
-            self._msk.notes_create,
-            text=f"フォローありがとうございます、{mention}さん\n「フォローして」とメンションしながら投稿すると、フォローバックするよ"
+        await self._note_poster.standalone(
+            f"フォローありがとうございます、{mention}さん\n「フォローして」とメンションしながら投稿すると、フォローバックするよ",
         )
         logger.info("フォローされました: %s", mention)

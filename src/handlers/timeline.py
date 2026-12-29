@@ -9,8 +9,9 @@ from misskey import Misskey
 
 from .. import clock, config
 from ..services import openrouter
+from ..services.note_poster import NotePoster
 from ..stores.user_store import UserStore
-from ..utils import Audience, reply_audience
+from ..utils import Audience
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,7 @@ class TimelineHandler:
         self._msk = msk
         self._store = store
         self._my_id = my_id
+        self._note_poster = NotePoster(msk, my_id=my_id)
         # user_id -> (判定時刻, nobot かどうか)
         self._nobot_cache: dict[str, tuple[float, bool]] = {}
         # (monotonic時刻, 投稿者ID[人数集計専用], 匿名化済みテキスト)
@@ -107,7 +109,6 @@ class TimelineHandler:
         text = note["text"]
         user = note["user"]
         user_id = user["id"]
-        vis, forced_visible_ids = reply_audience(note)
 
         # メンション処理は MentionHandler が担当
         if self._my_id in note.get("mentions", []):
@@ -127,14 +128,10 @@ class TimelineHandler:
                         )
                         return
                     name = self._store.get_display_name(user_id, user)
-                    params = {
-                        "text": f"呼んだ？ {name}さん",
-                        "reply_id": note["id"],
-                        "visibility": vis,
-                    }
-                    if forced_visible_ids is not None:
-                        params["visible_user_ids"] = forced_visible_ids
-                    await asyncio.to_thread(self._msk.notes_create, **params)
+                    await self._note_poster.reply(
+                        note,
+                        text=f"呼んだ？ {name}さん",
+                    )
                     return
 
         await self._record_for_monologue(note)
@@ -243,11 +240,7 @@ class TimelineHandler:
                 post_text = post_text[:MONOLOGUE_OUTPUT_MAX_CHARS]
 
             try:
-                await asyncio.to_thread(
-                    self._msk.notes_create,
-                    text=post_text,
-                    visibility="public",
-                )
+                await self._note_poster.standalone(post_text)
             except Exception:
                 logger.error("タイムライン独り言の投稿に失敗しました", exc_info=True)
                 return

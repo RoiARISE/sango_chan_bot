@@ -15,6 +15,7 @@ async def test_follow_handler_mentions_the_new_follower(msk, store):
     assert "@user_1" in reply["text"]
     assert "フォローありがとうございます" in reply["text"]
     assert "フォローバックするよ" in reply["text"]
+    assert reply["visibility"] == "public"
 
 
 async def test_follow_handler_uses_remote_mention(msk, store):
