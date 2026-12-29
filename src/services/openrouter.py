@@ -12,6 +12,17 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 _gcp_credentials = None
 
+def _build_chat_payload(messages: list) -> dict:
+    """OpenAI互換 /chat/completions のリクエストボディを組み立てる。"""
+    payload: dict = {
+        "model": config.LLM_MODEL,
+        "messages": messages,
+    }
+    if config.LLM_REASONING_EFFORT:
+        payload["reasoning_effort"] = config.LLM_REASONING_EFFORT
+    return payload
+
+
 def _get_auth_headers() -> dict:
     """
     認証ヘッダーを取得する。
@@ -293,7 +304,8 @@ async def chat_with_history(
             "・最新情報・天気・ニュース・新しいリリース・具体的な事実確認など、自分の知識だけでは古かったり不確かな質問では、"
             "まず action に \"search\" を選んで自分で調べてください。\n"
             "・検索クエリは「現在の日時」と会話の流れを踏まえ、最適なキーワード（必要に応じて具体的な年月・英語キーワード・time_range・topic）を自分で組み立ててください。\n"
-            "・検索結果の公開日が古かったり情報不足な場合は、別の切り口（英語化・年月明記・time_range の変更など）で追い検索できます。\n"
+            "・基本は 1 回の検索で答えの概要が分かったら無理に追い検索せず、そのまま action: \"reply\" で簡潔に返答してください。\n"
+            "・追い検索は検索結果が空・公開日が明らかに古い・必要な事実が欠けているときだけ、別の切り口（英語化・年月明記・time_range の変更など）で行ってください。\n"
             "・action に \"search\" を選ぶ場合は、他の文字を入れず以下の JSON 形式のみを出力してください:\n"
             "{\n"
             '  "action": "search",\n'
@@ -357,10 +369,7 @@ async def chat_with_history(
             response = await client.post(
                 url=f"{config.LLM_ENDPOINT}/chat/completions",
                 headers=_get_auth_headers(),
-                json={
-                    "model": config.LLM_MODEL,
-                    "messages": messages,
-                },
+                json=_build_chat_payload(messages),
                 timeout=config.LLM_TIMEOUT,
             )
         except httpx.TimeoutException:
@@ -498,10 +507,7 @@ async def analyze_user_interaction(
             response = await client.post(
                 url=f"{config.LLM_ENDPOINT}/chat/completions",
                 headers=_get_auth_headers(),
-                json={
-                    "model": config.LLM_MODEL,
-                    "messages": messages,
-                },
+                json=_build_chat_payload(messages),
                 timeout=config.LLM_TIMEOUT,
             )
         except Exception:
@@ -613,10 +619,7 @@ async def generate_timeline_monologue(snippets: list[str]) -> dict:
             response = await client.post(
                 url=f"{config.LLM_ENDPOINT}/chat/completions",
                 headers=_get_auth_headers(),
-                json={
-                    "model": config.LLM_MODEL,
-                    "messages": messages,
-                },
+                json=_build_chat_payload(messages),
                 timeout=config.LLM_TIMEOUT,
             )
         except Exception:

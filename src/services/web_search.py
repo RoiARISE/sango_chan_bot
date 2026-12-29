@@ -19,7 +19,7 @@ from .. import clock, config
 logger = logging.getLogger(__name__)
 
 MAX_RESULT_TITLE_CHARS = 120
-MAX_RESULT_CONTENT_CHARS = 300
+MAX_RESULT_CONTENT_CHARS = 220
 VALID_TIME_RANGES = frozenset({"day", "week", "month", "year"})
 VALID_TOPICS = frozenset({"general", "news"})
 
