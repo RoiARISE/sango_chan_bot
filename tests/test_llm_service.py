@@ -561,3 +561,32 @@ async def test_user_intro_context_is_passed_without_polluting_history_or_profile
     update.assert_awaited_once()
     analyzed_history = update.await_args.args[2]
     assert all("紅茶派" not in m["content"] for m in analyzed_history)
+
+
+async def test_web_search_context_is_passed_without_polluting_history_or_profile(store):
+    chat = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "明日は晴れみたいだよ", "reason": "search"}
+    )
+    update = mock.AsyncMock()
+    search_ctx = "検索クエリ: 明日の天気\n検索結果（抜粋・URL省略）:\n1. 気象情報: 関東は晴れマーク"
+
+    with mock.patch.object(llm, "PROFILE_UPDATE_DELAY", 0.01), \
+         mock.patch.object(llm.openrouter, "chat_with_history", chat), \
+         mock.patch.object(llm, "_update_user_profile_in_background", update):
+        await llm.run_llm(
+            "user-1",
+            "みー",
+            "明日の天気を調べて",
+            is_reply=False,
+            store=store,
+            audience=Audience("public"),
+            web_search_context=search_ctx,
+        )
+        await asyncio.sleep(0.04)
+
+    assert chat.await_args.kwargs["web_search_context"] == search_ctx
+    assert all(search_ctx not in m["content"] for m in llm.user_memories["user-1"])
+    assert all("関東は晴れマーク" not in m["content"] for m in llm.user_memories["user-1"])
+    update.assert_awaited_once()
+    analyzed_history = update.await_args.args[2]
+    assert all("関東は晴れマーク" not in m["content"] for m in analyzed_history)
