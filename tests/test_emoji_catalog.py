@@ -219,3 +219,75 @@ def test_token_extraction_short_message_check_and_svg_exclusion(tmp_path):
     ctx = catalog.build_emoji_context(meta, has_attached_images=True)
     assert "画像そのものの見た目・表情・文字を優先" in ctx
     assert "布団にくるまる猫" in ctx
+
+
+def test_v1_and_v2_description_json_compatibility(tmp_path):
+    import json
+
+    desc_path = tmp_path / "emoji_descriptions.json"
+    desc_path.write_text(
+        json.dumps(
+            {
+                "legacy_emoji": "手書きのV1説明",
+                "v2_emoji": {
+                    "description": "眠そうな猫",
+                    "tags": ["眠い", "おやすみ"],
+                    "reaction_ready": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    catalog = emoji_catalog.EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(desc_path),
+    )
+    loaded = catalog.load_descriptions()
+    assert loaded["legacy_emoji"].description == "手書きのV1説明"
+    assert loaded["legacy_emoji"].reaction_ready is True
+    assert loaded["v2_emoji"].description == "眠そうな猫"
+    assert loaded["v2_emoji"].tags == ("眠い", "おやすみ")
+    assert loaded["v2_emoji"].reaction_ready is False
+
+    catalog.save_descriptions()
+    reloaded = emoji_catalog.EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(desc_path),
+    )
+    assert reloaded.get_description_entry("v2_emoji") == loaded["v2_emoji"]
+
+
+def test_context_aware_palette_selects_matching_emojis_within_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(emoji_catalog.config, "CUSTOM_EMOJI_ALLOWLIST", ())
+    monkeypatch.setattr(emoji_catalog.config, "CUSTOM_EMOJI_CATEGORIES", ())
+    monkeypatch.setattr(emoji_catalog.config, "CUSTOM_EMOJI_PALETTE_MAX", 10)
+    monkeypatch.setattr(emoji_catalog.config, "CUSTOM_EMOJI_PALETTE_CONTEXT_MAX", 5)
+
+    catalog = emoji_catalog.EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(tmp_path / "emoji_descriptions.json"),
+    )
+    catalog._emojis = {
+        f"e{i}": emoji_catalog.CustomEmoji(f"e{i}", "", (), f"https://cdn.example/e{i}.png")
+        for i in range(30)
+    }
+    for i in range(25):
+        catalog.set_description(f"e{i}", f"普段用の絵文字{i}", tags=["日常"], reaction_ready=True)
+    catalog.set_description("e25", "ぐっすり寝ている猫", tags=["眠い", "おやすみ"], reaction_ready=True)
+    catalog.set_description("e26", "うとうとする絵文字", tags=["睡眠", "眠い"], reaction_ready=True)
+    for i in range(27, 30):
+        catalog.set_description(f"e{i}", f"内輪ネタ{i}", tags=["内輪"], reaction_ready=False)
+
+    selected = catalog.get_palette_emojis(query_text="今日はすごく眠いからおやすみ")
+    selected_names = [e.name for e in selected]
+
+    assert len(selected_names) == 10
+    assert "e25" in selected_names[:2]
+    assert "e26" in selected_names[:2]
+    # reaction_ready=True が十分あるため、内輪ネタ（False）は定番枠に混ざらない
+    assert all(f"e{i}" not in selected_names for i in range(27, 30))
+
+    palette_text = catalog.build_reaction_palette_text(query_text="眠いよ")
+    assert "[眠い, おやすみ]" in palette_text

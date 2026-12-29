@@ -577,3 +577,36 @@ async def test_describe_custom_emoji_sends_image_and_handles_errors(monkeypatch)
 
     monkeypatch.setattr(openrouter.config, "LLM_ENABLE", False)
     assert await openrouter.describe_custom_emoji("blob_03", "https://cdn.example/blob_03.webp") == ""
+
+
+async def test_describe_custom_emojis_batch_and_entry_fallback(monkeypatch):
+    monkeypatch.setattr(openrouter.config, "LLM_ENABLE", True)
+    batch_json = (
+        '{"blob_03": {"description": "布団にくるまる猫", "tags": ["寒い", "ねこ"], "reaction_ready": true},'
+        ' "good_01": {"description": "サムズアップ", "tags": ["了解"], "reaction_ready": false},'
+        ' "unknown": {"description": "無視されるべき", "tags": [], "reaction_ready": true}}'
+    )
+    items = [
+        {"name": "blob_03", "url": "https://cdn.example/blob_03.webp", "category": "ねこ", "aliases": ("cat",)},
+        {"name": "good_01", "url": "https://cdn.example/good_01.png", "category": "感情", "aliases": ()},
+    ]
+
+    with install_client(response=FakeResponse(body=choice(batch_json))):
+        result = await openrouter.describe_custom_emojis_batch(items)
+
+    assert result == {
+        "blob_03": {"description": "布団にくるまる猫", "tags": ["寒い", "ねこ"], "reaction_ready": True},
+        "good_01": {"description": "サムズアップ", "tags": ["了解"], "reaction_ready": False},
+    }
+    sent_content = FakeClient.instances[0].request["json"]["messages"][0]["content"]
+    assert any(part.get("type") == "image_url" and part["image_url"]["url"] == "https://cdn.example/blob_03.webp" for part in sent_content)
+    assert any(part.get("type") == "image_url" and part["image_url"]["url"] == "https://cdn.example/good_01.png" for part in sent_content)
+
+    # エラー時は None を返す
+    with install_client(response=FakeResponse(status=400, body={"error": "bad"})):
+        assert await openrouter.describe_custom_emojis_batch(items) is None
+
+    # 1枚構造化版はJSONでもプレーンテキストでも正規化して返す
+    with install_client(response=FakeResponse(body=choice("シンプルな笑顔の絵文字"))):
+        entry = await openrouter.describe_custom_emoji_entry("smile", "https://cdn.example/smile.png")
+    assert entry == {"description": "シンプルな笑顔の絵文字", "tags": [], "reaction_ready": True}
