@@ -1861,3 +1861,45 @@ async def test_emoji_scan_all_batches_saves_incrementally_and_falls_back_on_erro
     assert catalog.get_description("e1") == "絵文字1"
     assert catalog.get_description("e3") == "絵文字3"
     assert catalog.get_description("e4_bad") == ""
+
+
+async def test_emoji_scan_all_skips_sensitive_emojis_without_sending_to_llm(
+    msk, store, tmp_path, monkeypatch
+):
+    from src.services.emoji_catalog import CustomEmoji, EmojiCatalog
+
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_CATEGORIES", ())
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ALLOWLIST", ())
+
+    catalog = EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(tmp_path / "emoji_descriptions.json"),
+    )
+    catalog._emojis = {
+        "safe_1": CustomEmoji("safe_1", "", (), "https://cdn.example/safe_1.png", is_sensitive=False),
+        "nsfw_1": CustomEmoji("nsfw_1", "", (), "https://cdn.example/nsfw_1.png", is_sensitive=True),
+    }
+    catalog.refresh = mock.AsyncMock(return_value=True)
+
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+    validate_mock = mock.AsyncMock(side_effect=lambda u: u)
+    entry_mock = mock.AsyncMock(
+        return_value={"description": "安全な絵文字", "tags": ["嬉しい"], "reaction_ready": True}
+    )
+
+    with mock.patch.object(mention.image_utils, "validate_image_url", validate_mock), \
+         mock.patch.object(mention.openrouter, "describe_custom_emoji_entry", entry_mock), \
+         mock.patch.object(mention.asyncio, "sleep", mock.AsyncMock()):
+        await handler.handle(fakes.note(nid="sens-1", user_id="admin-id", text="@sango 絵文字スキャン 全件 強制"))
+
+    # センシティブ絵文字は画像URL検証にもLLMにも渡されない
+    validate_mock.assert_awaited_once_with("https://cdn.example/safe_1.png")
+    entry_mock.assert_awaited_once()
+    assert entry_mock.await_args.args[0] == "safe_1"
+    assert catalog.get_description("safe_1") == "安全な絵文字"
+    assert catalog.get_description("nsfw_1") == ""
+    assert "新規学習: 1件 / 既存スキップ: 0件 / センシティブ除外: 1件 / 失敗・非対応: 0件" in msk.created_notes()[-1]["text"]
