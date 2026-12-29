@@ -291,3 +291,59 @@ def test_context_aware_palette_selects_matching_emojis_within_limit(tmp_path, mo
 
     palette_text = catalog.build_reaction_palette_text(query_text="眠いよ")
     assert "[眠い, おやすみ]" in palette_text
+
+
+async def test_sensitive_custom_emojis_are_excluded_everywhere(tmp_path, monkeypatch):
+    payload = {
+        "emojis": [
+            {
+                "name": "safe_cat",
+                "category": "ねこ",
+                "aliases": ["cat"],
+                "url": "https://cdn.example/safe_cat.png",
+            },
+            {
+                "name": "nsfw_emoji",
+                "category": "ねこ",
+                "aliases": ["nsfw"],
+                "url": "https://cdn.example/nsfw_emoji.png",
+                "isSensitive": True,
+            },
+        ]
+    }
+    catalog = emoji_catalog.EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(tmp_path / "emoji_descriptions.json"),
+    )
+    with install_client(response=FakeResponse(body=payload)):
+        await catalog.refresh()
+
+    assert catalog.get("nsfw_emoji").is_sensitive is True
+    assert [e.name for e in catalog.get_all_emojis()] == ["safe_cat"]
+    assert [e.name for e in catalog.get_all_emojis(include_sensitive=True)] == [
+        "safe_cat",
+        "nsfw_emoji",
+    ]
+
+    # allowlist・カテゴリ・説明辞書に入っていてもパレットから必ず除外される
+    monkeypatch.setattr(emoji_catalog.config, "CUSTOM_EMOJI_ALLOWLIST", ("nsfw_emoji", "safe_cat"))
+    monkeypatch.setattr(emoji_catalog.config, "CUSTOM_EMOJI_CATEGORIES", ("ねこ",))
+    catalog.set_description("nsfw_emoji", "手書き説明", tags=["ねこ"], reaction_ready=True)
+    assert [e.name for e in catalog.get_palette_emojis(query_text="ねこ")] == ["safe_cat"]
+
+    # リアクション検証でもセンシティブ絵文字は ❤️ へフォールバックされる
+    assert catalog.sanitize_reaction(":safe_cat:") == ":safe_cat:"
+    assert catalog.sanitize_reaction(":nsfw_emoji:") == "❤️"
+
+    # 受信時の画像 URL 解決でも LLM へ送信対象にしない
+    urls, meta = catalog.resolve_emoji_media(
+        {"emojis": {"nsfw_emoji": "https://cdn.example/nsfw_emoji.png"}},
+        [("nsfw_emoji", None), ("safe_cat", None)],
+        max_count=2,
+    )
+    assert urls == ["https://cdn.example/safe_cat.png"]
+    assert meta[0]["is_sensitive"] is True
+    assert meta[0]["has_image"] is False
+    assert meta[0]["description"] == ""
+    ctx = catalog.build_emoji_context(meta, has_attached_images=True)
+    assert "センシティブ指定のため画像は読み込んでいません" in ctx

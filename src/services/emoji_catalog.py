@@ -36,6 +36,7 @@ class CustomEmoji:
     category: str = ""
     aliases: tuple[str, ...] = ()
     url: str = ""
+    is_sensitive: bool = False
 
 
 @dataclass(frozen=True)
@@ -156,8 +157,10 @@ class EmojiCatalog:
     def get(self, name: str) -> CustomEmoji | None:
         return self._emojis.get(name)
 
-    def get_all_emojis(self) -> list[CustomEmoji]:
-        return list(self._emojis.values())
+    def get_all_emojis(self, *, include_sensitive: bool = False) -> list[CustomEmoji]:
+        if include_sensitive:
+            return list(self._emojis.values())
+        return [emoji for emoji in self._emojis.values() if not emoji.is_sensitive]
 
     def get_description_entry(self, name: str) -> EmojiDescription | None:
         if not self._descriptions_loaded:
@@ -317,18 +320,25 @@ class EmojiCatalog:
                 else ()
             )
             emoji_url = str(item.get("url") or "").strip()
+            is_sensitive = bool(item.get("isSensitive", False))
             parsed[name] = CustomEmoji(
                 name=name,
                 category=category,
                 aliases=aliases,
                 url=emoji_url,
+                is_sensitive=is_sensitive,
             )
 
         self._emojis = parsed
         self._loaded_at = monotonic()
         if not self._descriptions_loaded:
             self.load_descriptions()
-        logger.info("カスタム絵文字カタログを更新しました: %d件", len(parsed))
+        sensitive_count = sum(1 for e in parsed.values() if e.is_sensitive)
+        logger.info(
+            "カスタム絵文字カタログを更新しました: %d件（センシティブ除外対象: %d件）",
+            len(parsed),
+            sensitive_count,
+        )
         return True
 
     async def ensure_loaded(self) -> None:
@@ -362,14 +372,14 @@ class EmojiCatalog:
         for raw_name in config.CUSTOM_EMOJI_ALLOWLIST:
             name = raw_name.strip().strip(":")
             emoji = self._emojis.get(name)
-            if emoji is not None and emoji.name not in seen:
+            if emoji is not None and not emoji.is_sensitive and emoji.name not in seen:
                 seen.add(emoji.name)
                 allowlist_items.append(emoji)
 
         allowed_categories = set(config.CUSTOM_EMOJI_CATEGORIES)
         if allowed_categories:
             for emoji in self._emojis.values():
-                if emoji.name in seen:
+                if emoji.is_sensitive or emoji.name in seen:
                     continue
                 cat_label = emoji.category if emoji.category else "未分類"
                 if emoji.category in allowed_categories or cat_label in allowed_categories:
@@ -378,7 +388,7 @@ class EmojiCatalog:
 
         for name in self._descriptions:
             emoji = self._emojis.get(name)
-            if emoji is not None and emoji.name not in seen:
+            if emoji is not None and not emoji.is_sensitive and emoji.name not in seen:
                 seen.add(emoji.name)
                 dict_only_items.append(emoji)
 
@@ -525,7 +535,14 @@ class EmojiCatalog:
         local_match = _LOCAL_REACTION_RE.match(cleaned)
         if local_match:
             name = local_match.group(1)
-            if name in self._emojis:
+            emoji = self._emojis.get(name)
+            if emoji is not None:
+                if emoji.is_sensitive:
+                    logger.info(
+                        "センシティブ指定のカスタム絵文字リアクションをフォールバックします: %s",
+                        cleaned,
+                    )
+                    return fallback
                 return cleaned
             logger.info("カタログに存在しないカスタム絵文字リアクションをフォールバックします: %s", cleaned)
             return fallback
@@ -556,13 +573,26 @@ class EmojiCatalog:
         for name, host in tokens[:limit]:
             token_str = f":{name}@{host}:" if host else f":{name}:"
             lookup_key = f"{name}@{host}" if host else name
+            catalog_entry = None if host else self._emojis.get(name)
+            if catalog_entry is not None and catalog_entry.is_sensitive:
+                metadata.append(
+                    {
+                        "token": token_str,
+                        "name": name,
+                        "description": "",
+                        "aliases": (),
+                        "has_image": False,
+                        "is_sensitive": True,
+                    }
+                )
+                continue
+
             url = ""
             if isinstance(note_emojis.get(lookup_key), str):
                 url = note_emojis[lookup_key].strip()
             elif not host and isinstance(note_emojis.get(name), str):
                 url = note_emojis[name].strip()
 
-            catalog_entry = None if host else self._emojis.get(name)
             if not url and catalog_entry is not None:
                 url = catalog_entry.url
 
@@ -581,6 +611,7 @@ class EmojiCatalog:
                     "description": desc,
                     "aliases": aliases,
                     "has_image": has_image,
+                    "is_sensitive": False,
                 }
             )
 
@@ -608,7 +639,9 @@ class EmojiCatalog:
 
         for item in metadata:
             parts = [item["token"]]
-            if item.get("description"):
+            if item.get("is_sensitive"):
+                parts.append("センシティブ指定のため画像は読み込んでいません")
+            elif item.get("description"):
                 parts.append(f"説明: {item['description']}")
             elif item.get("aliases"):
                 parts.append(f"参考別名: {', '.join(item['aliases'][:5])}")

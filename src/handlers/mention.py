@@ -478,7 +478,7 @@ class MentionHandler:
             self._emoji_catalog.load_descriptions()
 
             targets = (
-                self._emoji_catalog.get_all_emojis()
+                self._emoji_catalog.get_all_emojis(include_sensitive=True)
                 if scan_all
                 else self._emoji_catalog.get_palette_emojis()
             )
@@ -494,10 +494,15 @@ class MentionHandler:
 
             learned = 0
             skipped = 0
+            sensitive_skipped = 0
             failed = 0
             pending: list[tuple[emoji_catalog_mod.CustomEmoji, str]] = []
 
             for emoji in targets:
+                if emoji.is_sensitive:
+                    sensitive_skipped += 1
+                    continue
+
                 if not force and self._emoji_catalog.get_description(emoji.name):
                     skipped += 1
                     continue
@@ -515,7 +520,7 @@ class MentionHandler:
 
             batch_size = max(1, config.CUSTOM_EMOJI_SCAN_BATCH_SIZE)
             total = len(targets)
-            processed = skipped + failed
+            processed = skipped + sensitive_skipped + failed
 
             for start in range(0, len(pending), batch_size):
                 chunk = pending[start : start + batch_size]
@@ -595,11 +600,16 @@ class MentionHandler:
                 )
                 await asyncio.sleep(0.5)
 
+            sensitive_part = (
+                f" / センシティブ除外: {sensitive_skipped}件"
+                if sensitive_skipped > 0
+                else ""
+            )
             await self._note_poster.reply(
                 note,
                 text=(
-                    f"終わったよー！\n"
-                    f"新規学習: {learned}件 / 既存スキップ: {skipped}件 / 失敗・非対応: {failed}件"
+                    f"終わったよー\n"
+                    f"新規学習: {learned}件 / 既存スキップ: {skipped}件{sensitive_part} / 失敗・非対応: {failed}件"
                 ),
             )
 
