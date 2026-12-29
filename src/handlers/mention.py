@@ -423,14 +423,22 @@ class MentionHandler:
             )
             return
 
+        pruned = self._emoji_catalog.prune_sensitive_descriptions()
+        if pruned > 0:
+            try:
+                self._emoji_catalog.save_descriptions()
+            except Exception:
+                logger.warning("センシティブ除外後の辞書保存に失敗しました", exc_info=True)
+
         palette_count = len(self._emoji_catalog.get_palette_emojis())
+        pruned_part = f" / センシティブ辞書削除: {pruned}件" if pruned > 0 else ""
         await self._note_poster.reply(
             note,
             text=(
                 f"カスタム絵文字を同期したよ！\n"
                 f"自鯖登録: {self._emoji_catalog.emoji_count}件 / "
                 f"パレット対象: {palette_count}件 / "
-                f"説明登録済み: {self._emoji_catalog.description_count}件"
+                f"説明登録済み: {self._emoji_catalog.description_count}件{pruned_part}"
             ),
         )
 
@@ -476,6 +484,12 @@ class MentionHandler:
             await self._note_poster.reply(note, text=start_msg)
             await self._emoji_catalog.refresh()
             self._emoji_catalog.load_descriptions()
+            pruned_sensitive = self._emoji_catalog.prune_sensitive_descriptions()
+            if pruned_sensitive > 0:
+                try:
+                    self._emoji_catalog.save_descriptions()
+                except Exception:
+                    logger.warning("センシティブ除外後の辞書保存に失敗しました", exc_info=True)
 
             targets = (
                 self._emoji_catalog.get_all_emojis(include_sensitive=True)
@@ -1021,7 +1035,16 @@ class MentionHandler:
                 continue
             if len(body) > MAX_REPLY_CONTEXT_CHARS_PER_NOTE:
                 body = body[:MAX_REPLY_CONTEXT_CHARS_PER_NOTE] + "…"
-            lines.append(f"[{speaker}]: {body}")
+            line = f"[{speaker}]: {body}"
+            my_reaction = (anc.get("myReaction") or "").strip()
+            if my_reaction and my_reaction != "💭":
+                reaction_label = (
+                    self._emoji_catalog.format_reaction_for_context(my_reaction)
+                    if config.CUSTOM_EMOJI_ENABLE
+                    else my_reaction
+                )
+                line += f" [さんごのリアクション: {reaction_label}]"
+            lines.append(line)
 
         return "\n".join(lines), parent_images, parent_sensitive
 
@@ -1411,6 +1434,9 @@ class MentionHandler:
             cleaned_text = re.sub(r'\+LLM|@\w+(?:@[\w.]+)?', '', text).strip()
             user_name = self._store.get_display_name(user_id, user)
 
+            if config.CUSTOM_EMOJI_ENABLE and config.LLM_ENABLE:
+                await self._emoji_catalog.ensure_loaded()
+
             # リプライ先が bot 自身のノートのときだけ会話スレッドを継続する
             is_reply, parent_note = await self._resolve_reply_parent(note)
 
@@ -1458,25 +1484,28 @@ class MentionHandler:
             validated_image_urls = None
             using_emoji_images = False
             emoji_context = ""
+            emoji_history_note = ""
             reaction_emoji_palette = ""
 
             if image_urls and config.LLM_ENABLE:
                 validated_image_urls = await image_utils.validate_image_urls(image_urls)
 
             if config.CUSTOM_EMOJI_ENABLE and config.LLM_ENABLE:
-                await self._emoji_catalog.ensure_loaded()
                 reaction_emoji_palette = self._emoji_catalog.build_reaction_palette_text(
                     query_text=cleaned_text
                 )
 
-                # 直接添付画像も親ノート画像も無く、絵文字単体〜短文のときだけオンデマンド視覚認識
-                if not validated_image_urls:
-                    body_without_bot = self._strip_bot_mention(text)
-                    if emoji_catalog_mod.is_short_emoji_message(body_without_bot):
-                        tokens = emoji_catalog_mod.extract_custom_emoji_tokens(body_without_bot)
-                        raw_emoji_urls, emoji_meta = self._emoji_catalog.resolve_emoji_media(
-                            note, tokens
-                        )
+                body_without_bot = self._strip_bot_mention(text)
+                tokens = emoji_catalog_mod.extract_custom_emoji_tokens(body_without_bot)
+                if tokens:
+                    raw_emoji_urls, emoji_meta = self._emoji_catalog.resolve_emoji_media(
+                        note, tokens
+                    )
+                    emoji_history_note = self._emoji_catalog.build_emoji_history_note(emoji_meta)
+                    # 直接添付画像も親ノート画像も無く、絵文字単体〜短文のときだけオンデマンド視覚認識
+                    if not validated_image_urls and emoji_catalog_mod.is_short_emoji_message(
+                        body_without_bot
+                    ):
                         validated_emoji_urls: list[str] = []
                         if raw_emoji_urls:
                             validated_emoji_urls = await image_utils.validate_image_urls(
@@ -1489,7 +1518,20 @@ class MentionHandler:
                         emoji_context = self._emoji_catalog.build_emoji_context(
                             emoji_meta,
                             has_attached_images=bool(validated_emoji_urls),
+                            images_requested=True,
                         )
+                    else:
+                        described_meta = [
+                            item
+                            for item in emoji_meta
+                            if item.get("description") or item.get("is_sensitive")
+                        ]
+                        if described_meta:
+                            emoji_context = self._emoji_catalog.build_emoji_context(
+                                described_meta,
+                                has_attached_images=False,
+                                images_requested=False,
+                            )
 
             try:
                 result = await llm.run_llm(
@@ -1505,6 +1547,7 @@ class MentionHandler:
                     reply_context=reply_context,
                     user_intro_context=user_intro_context,
                     emoji_context=emoji_context,
+                    emoji_history_note=emoji_history_note,
                     reaction_emoji_palette=reaction_emoji_palette,
                     image_retry_on_error=using_emoji_images,
                     web_search_executor=web_search_executor,
@@ -1556,6 +1599,12 @@ class MentionHandler:
                 if (user_intro_context or result.get("used_web_search")) and reply_text:
                     reply_text = _sanitize_mentions(reply_text)
                 if reaction:
+                    reaction_label = (
+                        self._emoji_catalog.format_reaction_for_context(reaction)
+                        if config.CUSTOM_EMOJI_ENABLE
+                        else reaction
+                    )
+                    llm.record_last_reaction(user_id, reaction_label, audience)
                     try:
                         await asyncio.to_thread(self._msk.notes_reactions_create, note_id=note["id"], reaction=reaction)
                     except Exception:

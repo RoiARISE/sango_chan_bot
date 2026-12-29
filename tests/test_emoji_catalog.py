@@ -348,3 +348,22 @@ async def test_sensitive_custom_emojis_are_excluded_everywhere(tmp_path, monkeyp
     assert meta[0]["description"] == ""
     ctx = catalog.build_emoji_context(meta, has_attached_images=True)
     assert "センシティブ指定のため画像は読み込んでいません" in ctx
+
+    # 辞書クリーンアップ・リアクション表記・履歴メモ
+    catalog.set_description("safe_cat", "かわいい白猫", tags=["猫"], reaction_ready=True)
+    assert catalog.format_reaction_for_context(":safe_cat:") == ":safe_cat:（かわいい白猫）"
+    assert catalog.format_reaction_for_context(":nsfw_emoji:") == ":nsfw_emoji:（センシティブ指定絵文字）"
+    assert catalog.format_reaction_for_context("👀") == "👀"
+
+    history_note = catalog.build_emoji_history_note(
+        [
+            {"token": ":safe_cat:", "description": "かわいい白猫", "is_sensitive": False},
+            {"token": ":nsfw_emoji:", "description": "秘密", "is_sensitive": True},
+        ]
+    )
+    assert history_note == "[カスタム絵文字の参考説明: :safe_cat:=かわいい白猫]"
+
+    pruned = catalog.prune_sensitive_descriptions()
+    assert pruned == 1
+    assert catalog.get_description("nsfw_emoji") == ""
+    assert catalog.get_description("safe_cat") == "かわいい白猫"

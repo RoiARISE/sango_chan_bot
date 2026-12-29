@@ -1732,11 +1732,13 @@ async def test_custom_emoji_short_message_passes_image_and_sanitizes_reaction(
     assert "画像そのものの見た目・表情・文字を優先" in first_kwargs["emoji_context"]
     assert "- :blob_03: — 布団にくるまる猫" in first_kwargs["reaction_emoji_palette"]
 
-    # 2通目は50文字超の長文なので絵文字画像認識を発動しない
+    # 2通目は50文字超の長文なので絵文字画像認識を発動しないが、学習済み辞書説明はテキスト補助として渡す
     second_kwargs = run_llm.await_args_list[1].kwargs
     assert second_kwargs["image_urls"] is None
     assert second_kwargs["image_retry_on_error"] is False
-    assert second_kwargs["emoji_context"] == ""
+    assert "画像は添付されていません" in second_kwargs["emoji_context"]
+    assert "布団にくるまる猫" in second_kwargs["emoji_context"]
+    assert ":blob_03:=布団にくるまる猫" in second_kwargs["emoji_history_note"]
 
     reactions = [
         params["reaction"]
@@ -1903,3 +1905,73 @@ async def test_emoji_scan_all_skips_sensitive_emojis_without_sending_to_llm(
     assert catalog.get_description("safe_1") == "安全な絵文字"
     assert catalog.get_description("nsfw_1") == ""
     assert "新規学習: 1件 / 既存スキップ: 0件 / センシティブ除外: 1件 / 失敗・非対応: 0件" in msk.created_notes()[-1]["text"]
+
+
+async def test_reply_context_includes_my_reaction_with_emoji_description(
+    msk, store, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+    catalog = _make_emoji_catalog(tmp_path)
+
+    msk.parent_note = {
+        "id": "p1",
+        "text": "んーそっかぁ",
+        "visibility": "home",
+        "userId": "user-1",
+        "user": {"id": "user-1", "username": "alice", "name": "アリス"},
+        "myReaction": ":blob_03:",
+    }
+
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "猫の絵文字をつけたよ", "reason": "ok"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(
+            fakes.note(
+                nid="c1",
+                user_id="user-1",
+                text="@sango なんでその絵文字を選んだ？",
+                replyId="p1",
+                visibility="home",
+            )
+        )
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 1)
+
+    reply_ctx = run_llm.await_args.kwargs["reply_context"]
+    assert "[さんごのリアクション: :blob_03:（布団にくるまる猫）]" in reply_ctx
+
+
+async def test_emoji_sync_prunes_newly_sensitive_descriptions(msk, store, tmp_path, monkeypatch):
+    from src.services.emoji_catalog import CustomEmoji, EmojiCatalog
+
+    monkeypatch.setattr(mention.config, "CUSTOM_EMOJI_ENABLE", True)
+    catalog = EmojiCatalog(
+        instance_url="3.5mbps.net",
+        descriptions_file=str(tmp_path / "emoji_descriptions.json"),
+    )
+    catalog.set_description("safe_1", "安全", tags=["安全"], reaction_ready=True)
+    catalog.set_description("turned_nsfw", "以前は安全だった", tags=["ネタ"], reaction_ready=True)
+    catalog.save_descriptions()
+
+    async def fake_refresh():
+        catalog._emojis = {
+            "safe_1": CustomEmoji("safe_1", "", (), "https://cdn.example/safe_1.png", is_sensitive=False),
+            "turned_nsfw": CustomEmoji("turned_nsfw", "", (), "https://cdn.example/nsfw.png", is_sensitive=True),
+        }
+        return True
+
+    catalog.refresh = mock.AsyncMock(side_effect=fake_refresh)
+    handler = mention.MentionHandler(
+        msk, store, admin_id="admin-id", my_username="sango", emoji_catalog=catalog
+    )
+
+    await handler.handle(fakes.note(nid="sync-1", user_id="admin-id", text="@sango 絵文字同期"))
+
+    assert catalog.get_description("turned_nsfw") == ""
+    assert catalog.get_description("safe_1") == "安全"
+    assert "センシティブ辞書削除: 1件" in msk.created_notes()[-1]["text"]
