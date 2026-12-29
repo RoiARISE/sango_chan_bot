@@ -1441,6 +1441,8 @@ async def test_web_search_disabled_or_missing_key_skips_search(
         ("@sango 検索: Python 3.14", "Python 3.14"),
         ("@sango 検索：東京の天気", "東京の天気"),
         ("@sango /search Misskey 最新版", "Misskey 最新版"),
+        ("@sango 今日の天気 検索", "今日の天気"),
+        ("@sango Python 3.14　検索？", "Python 3.14"),
         ("@sango 東京の天気について調べて", "東京の天気"),
         ("@sango ラーメンを検索して！", "ラーメン"),
         ("@sango Python 3.14を調べてほしい", "Python 3.14"),

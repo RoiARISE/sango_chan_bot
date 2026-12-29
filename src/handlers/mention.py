@@ -74,6 +74,7 @@ _USER_INTRO_AMBIGUOUS_CONTEXT = (
 _WEB_SEARCH_COMMAND_PATTERNS = (
     re.compile(r"^(?:検索\s*[:：]|/search(?=\s|$)|search\s*[:：])\s*(?P<query>.*)$", re.IGNORECASE | re.DOTALL),
     re.compile(r"^検索\s+(?P<query>.+)$", re.DOTALL),
+    re.compile(r"^(?P<query>.+?)\s+検索[\s？?！!。]*$", re.DOTALL),
 )
 _WEB_SEARCH_NATURAL_PATTERNS = (
     re.compile(
