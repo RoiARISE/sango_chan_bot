@@ -619,16 +619,34 @@ class EmojiCatalog:
 
     def prune_sensitive_descriptions(self) -> int:
         """カタログ上で isSensitive になった絵文字の説明を辞書から削除し、削除件数を返す。"""
+        sensitive_pruned, _ = self.prune_stale_descriptions(remove_missing=False)
+        return sensitive_pruned
+
+    def prune_stale_descriptions(self, *, remove_missing: bool = True) -> tuple[int, int]:
+        """センシティブ指定およびサーバーから削除済みの絵文字を辞書から整理する。
+
+        ``remove_missing=True`` でもカタログが空のときは誤消去防止のため未存在削除を行わない。
+        戻り値は ``(センシティブ削除件数, 削除済み絵文字整理件数)``。
+        """
         if not self._descriptions_loaded:
             self.load_descriptions()
-        to_remove = [
-            name
-            for name in self._descriptions
-            if (emoji := self._emojis.get(name)) is not None and emoji.is_sensitive
-        ]
-        for name in to_remove:
+        sensitive_remove: list[str] = []
+        missing_remove: list[str] = []
+        can_remove_missing = remove_missing and bool(self._emojis)
+
+        for name in list(self._descriptions):
+            emoji = self._emojis.get(name)
+            if emoji is None:
+                if can_remove_missing:
+                    missing_remove.append(name)
+            elif emoji.is_sensitive:
+                sensitive_remove.append(name)
+
+        for name in sensitive_remove:
             del self._descriptions[name]
-        return len(to_remove)
+        for name in missing_remove:
+            del self._descriptions[name]
+        return len(sensitive_remove), len(missing_remove)
 
     def format_reaction_for_context(self, reaction: str) -> str:
         """リアクション文字列に自鯖カスタム絵文字の説明（非センシティブ）があれば添えて返す。"""

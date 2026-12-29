@@ -367,3 +367,10 @@ async def test_sensitive_custom_emojis_are_excluded_everywhere(tmp_path, monkeyp
     assert pruned == 1
     assert catalog.get_description("nsfw_emoji") == ""
     assert catalog.get_description("safe_cat") == "かわいい白猫"
+
+    # サーバーから消えた絵文字の整理
+    catalog.set_description("deleted_emoji", "消えた絵文字", tags=["旧"], reaction_ready=True)
+    sens_cnt, missing_cnt = catalog.prune_stale_descriptions(remove_missing=True)
+    assert (sens_cnt, missing_cnt) == (0, 1)
+    assert catalog.get_description("deleted_emoji") == ""
+    assert catalog.get_description("safe_cat") == "かわいい白猫"
