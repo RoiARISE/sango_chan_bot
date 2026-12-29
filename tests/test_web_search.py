@@ -79,7 +79,12 @@ async def test_search_web_sends_tavily_request_and_parses_results(monkeypatch):
 
     body = {
         "results": [
-            {"title": "Misskey公式", "content": "オープンソースSNS", "url": "https://misskey.example/1"},
+            {
+                "title": "Misskey公式",
+                "content": "オープンソースSNS",
+                "url": "https://misskey.example/1",
+                "published_date": "2026-12-28",
+            },
             {"title": "", "content": ""},  # skipped
             {"title": "解説記事", "content": "仕組みの説明", "url": "https://misskey.example/2"},
             {"title": "3件目", "content": "上限で切られる", "url": "https://misskey.example/3"},
@@ -87,10 +92,20 @@ async def test_search_web_sends_tavily_request_and_parses_results(monkeypatch):
     }
 
     with install_client(response=FakeResponse(body=body)):
-        results = await web_search.search_web("  Misskey  ", max_results=2)
+        results = await web_search.search_web(
+            "  Misskey  ",
+            max_results=2,
+            time_range="month",
+            topic="news",
+        )
 
     assert results == [
-        web_search.SearchResult(title="Misskey公式", content="オープンソースSNS", url="https://misskey.example/1"),
+        web_search.SearchResult(
+            title="Misskey公式",
+            content="オープンソースSNS",
+            url="https://misskey.example/1",
+            published_date="2026-12-28",
+        ),
         web_search.SearchResult(title="解説記事", content="仕組みの説明", url="https://misskey.example/2"),
     ]
     req = FakeAsyncClient.instances[0].request
@@ -102,13 +117,21 @@ async def test_search_web_sends_tavily_request_and_parses_results(monkeypatch):
     assert req["json"] == {
         "query": "Misskey",
         "search_depth": "basic",
-        "topic": "general",
+        "topic": "news",
         "max_results": 2,
         "include_answer": False,
         "include_raw_content": False,
         "include_images": False,
+        "time_range": "month",
     }
     assert req["timeout"] == 12.0
+
+    # 不正な time_range / topic は安全なデフォルトへ正規化される
+    with install_client(response=FakeResponse(body={"results": []})):
+        await web_search.search_web("Misskey", time_range="century", topic="invalid")
+    normalized_payload = FakeAsyncClient.instances[0].request["json"]
+    assert normalized_payload["topic"] == "general"
+    assert "time_range" not in normalized_payload
 
 
 @pytest.mark.parametrize(
@@ -142,12 +165,16 @@ def test_format_search_context_omits_urls_sanitizes_mentions_and_truncates():
             title="記事 @author",
             content=f"内容 @someone {long_content}",
             url="https://secret-url.example/path",
+            published_date="2026-12-28",
         )
     ]
 
-    formatted = web_search.format_search_context("テスト @query", results)
+    formatted = web_search.format_search_context(
+        "テスト @query", results, time_range="week", topic="news"
+    )
 
-    assert "テスト @\u200bquery" in formatted
+    assert "テスト @\u200bquery (topic=news, time_range=week)" in formatted
+    assert "[公開日: 2026-12-28]" in formatted
     assert "記事 @\u200bauthor" in formatted
     assert "@\u200bsomeone" in formatted
     assert "https://secret-url.example/path" not in formatted
@@ -190,3 +217,27 @@ async def test_rate_limiter_enforces_cooldown_daily_limit_reset_and_admin_bypass
     # 日付が変わると日次上限がリセット
     current_day = "2026-12-30"
     assert await limiter.check("u3") is None
+
+
+async def test_rate_limiter_request_scoped_cooldown_allows_multi_step_followups(monkeypatch):
+    current_day = "2026-12-29"
+    current_time = 500.0
+    monkeypatch.setattr(web_search.clock, "today", lambda: current_day)
+    monkeypatch.setattr(web_search, "monotonic", lambda: current_time)
+
+    limiter = web_search.WebSearchRateLimiter(cooldown_seconds=60.0, daily_limit=3)
+
+    # 1リクエスト内で3回連続 record_api_call しても cooldown はまだ掛からない
+    assert await limiter.check_cooldown("u1") is False
+    for _ in range(3):
+        assert await limiter.check_daily_limit() is False
+        await limiter.record_api_call()
+    assert await limiter.check_daily_limit() is True
+    assert await limiter.check_cooldown("u1") is False
+
+    # リクエスト終了時にクールダウンを記録すると次リクエストはクールダウンで止まる
+    await limiter.record_user_cooldown("u1")
+    current_time = 520.0
+    assert await limiter.check_cooldown("u1") is True
+    current_time = 561.0
+    assert await limiter.check_cooldown("u1") is False

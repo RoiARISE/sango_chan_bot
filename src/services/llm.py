@@ -1,6 +1,8 @@
 import asyncio
 import logging
+from typing import Awaitable, Callable
 
+from .. import config
 from . import openrouter
 from ..stores.user_store import UserStore
 from ..utils import Audience
@@ -290,6 +292,9 @@ async def run_llm(
     reply_context: str = "",
     user_intro_context: str = "",
     web_search_context: str = "",
+    web_search_executor: Callable[[str, str | None, str], Awaitable[tuple[str, bool]]] | None = None,
+    web_search_hint: str = "",
+    max_search_steps: int | None = None,
 ) -> dict:
     """
     botから呼び出されるLLM実行関数。
@@ -373,17 +378,101 @@ async def run_llm(
             convo_context += " 話題が一区切りついている場合は、無理に会話を続けず react（リアクションのみで終了）を選択してフェードアウトしてください。"
 
         try:
-            result = await openrouter.chat_with_history(
-                messages_for_llm,
-                user_profile=user_profile,
-                intimacy=intimacy,
-                image_urls=image_urls,
-                convo_context=convo_context,
-                intent_hint=intent_hint,
-                reply_context=reply_context,
-                user_intro_context=user_intro_context,
-                web_search_context=web_search_context,
+            working_messages = list(messages_for_llm)
+            search_steps_used = 0
+            max_steps = (
+                config.WEB_SEARCH_MAX_STEPS
+                if max_search_steps is None
+                else max(0, max_search_steps)
             )
+            can_search = web_search_executor is not None and max_steps > 0
+            result: dict = {}
+
+            for _ in range(max_steps + 1):
+                remaining = max(0, max_steps - search_steps_used)
+                allow_search_now = can_search and remaining > 0
+                call_kwargs: dict = {
+                    "user_profile": user_profile,
+                    "intimacy": intimacy,
+                    "image_urls": image_urls if search_steps_used == 0 else None,
+                    "convo_context": convo_context,
+                    "intent_hint": intent_hint,
+                    "reply_context": reply_context,
+                    "user_intro_context": user_intro_context,
+                    "web_search_context": web_search_context,
+                }
+                if web_search_executor is not None or search_steps_used > 0:
+                    call_kwargs.update(
+                        allow_web_search=allow_search_now,
+                        web_search_hint=web_search_hint if search_steps_used == 0 else "",
+                        search_steps_remaining=remaining,
+                        search_used=search_steps_used > 0,
+                    )
+
+                result = await openrouter.chat_with_history(
+                    working_messages,
+                    **call_kwargs,
+                )
+
+                if (
+                    result.get("action") == "search"
+                    and allow_search_now
+                    and web_search_executor is not None
+                ):
+                    query = str(result.get("query") or "").strip()
+                    if not query:
+                        can_search = False
+                        continue
+                    time_range = result.get("time_range")
+                    topic = str(result.get("topic") or "general")
+                    search_steps_used += 1
+                    logger.info(
+                        "[%s] 自律Web検索を実行 (%d/%d): query=%r, time_range=%s, topic=%s",
+                        user_name,
+                        search_steps_used,
+                        max_steps,
+                        query,
+                        time_range,
+                        topic,
+                    )
+                    feedback_text, can_continue = await web_search_executor(
+                        query, time_range, topic
+                    )
+                    if not can_continue:
+                        can_search = False
+                    working_messages.append(
+                        {
+                            "role": "assistant",
+                            "content": (
+                                f"[Web検索を実行: query={query}, "
+                                f"time_range={time_range}, topic={topic}]"
+                            ),
+                        }
+                    )
+                    working_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                f"[システムからの検索結果通知（{search_steps_used}/{max_steps}回目・参考情報）]\n"
+                                f"{feedback_text}"
+                            ),
+                        }
+                    )
+                    continue
+
+                break
+
+            if result.get("action") == "search":
+                result = {
+                    "action": "reply",
+                    "reaction": "❓",
+                    "reply": "いろいろ調べてみたんだけど、うまくまとめられなかったみたい……",
+                    "reason": "search_step_limit_fallback",
+                }
+
+            if search_steps_used > 0:
+                result = dict(result)
+                result["used_web_search"] = True
 
             action = result.get("action", "reply")
             reply_text = result.get("reply", "")

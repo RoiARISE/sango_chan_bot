@@ -590,3 +590,126 @@ async def test_web_search_context_is_passed_without_polluting_history_or_profile
     update.assert_awaited_once()
     analyzed_history = update.await_args.args[2]
     assert all("関東は晴れマーク" not in m["content"] for m in analyzed_history)
+
+
+async def test_autonomous_web_search_loop_runs_followups_without_polluting_memory(store):
+    chat = mock.AsyncMock(
+        side_effect=[
+            {
+                "action": "search",
+                "query": "Claude 最新 2026",
+                "time_range": "month",
+                "topic": "general",
+                "reason": "initial",
+            },
+            {
+                "action": "search",
+                "query": "Claude release December 2026",
+                "time_range": "week",
+                "topic": "news",
+                "reason": "refine",
+            },
+            {
+                "action": "reply",
+                "reaction": "🔍",
+                "reply": "調べたよ、新しいモデルが出てるみたい",
+                "reason": "done",
+            },
+        ]
+    )
+    executor = mock.AsyncMock(
+        side_effect=[
+            ("検索結果1: 2026年2月の古い記事スニペット", True),
+            ("検索結果2: 2026年12月の最新公式スニペット", True),
+        ]
+    )
+    update = mock.AsyncMock()
+
+    with mock.patch.object(llm, "PROFILE_UPDATE_DELAY", 0.01), \
+         mock.patch.object(llm.openrouter, "chat_with_history", chat), \
+         mock.patch.object(llm, "_update_user_profile_in_background", update):
+        result = await llm.run_llm(
+            "user-1",
+            "みー",
+            "Claudeの最新モデルって？",
+            is_reply=False,
+            store=store,
+            audience=Audience("public"),
+            web_search_executor=executor,
+            web_search_hint="Claudeの最新モデル",
+            max_search_steps=3,
+        )
+        await asyncio.sleep(0.04)
+
+    assert result["action"] == "reply"
+    assert result["used_web_search"] is True
+    assert executor.await_count == 2
+    assert executor.await_args_list[0].args == ("Claude 最新 2026", "month", "general")
+    assert executor.await_args_list[1].args == ("Claude release December 2026", "week", "news")
+
+    # 1回目だけ hint を渡し、2回目以降は消去して無限強制検索を防ぐ
+    assert chat.await_args_list[0].kwargs["web_search_hint"] == "Claudeの最新モデル"
+    assert chat.await_args_list[0].kwargs["search_steps_remaining"] == 3
+    assert chat.await_args_list[1].kwargs["web_search_hint"] == ""
+    assert chat.await_args_list[1].kwargs["search_steps_remaining"] == 2
+    assert chat.await_args_list[2].kwargs["search_used"] is True
+
+    # 記憶にはユーザー発言と最終返信だけが残り、中間検索スニペットは混入しない
+    mem_contents = [m["content"] for m in llm.user_memories["user-1"]]
+    assert len(mem_contents) == 2
+    assert all("古い記事スニペット" not in c and "最新公式スニペット" not in c for c in mem_contents)
+    update.assert_awaited_once()
+    analyzed = update.await_args.args[2]
+    assert all("スニペット" not in m["content"] for m in analyzed)
+
+
+async def test_autonomous_web_search_enforces_max_steps_and_disables_further_search(store):
+    chat = mock.AsyncMock(
+        side_effect=[
+            {"action": "search", "query": "q1", "time_range": None, "topic": "general", "reason": "1"},
+            {"action": "search", "query": "q2", "time_range": None, "topic": "general", "reason": "2"},
+            {"action": "search", "query": "q3", "time_range": None, "topic": "general", "reason": "3"},
+            {"action": "reply", "reaction": "❤️", "reply": "ここまでしかわからなかったよ", "reason": "final"},
+        ]
+    )
+    executor = mock.AsyncMock(return_value=("結果", True))
+
+    with mock.patch.object(llm.openrouter, "chat_with_history", chat):
+        result = await llm.run_llm(
+            "user-1",
+            "みー",
+            "調べて",
+            is_reply=False,
+            store=store,
+            audience=Audience("public"),
+            web_search_executor=executor,
+            max_search_steps=3,
+        )
+
+    assert executor.await_count == 3
+    assert chat.await_count == 4
+    # 4回目の呼び出しでは allow_web_search=False が強制される
+    assert chat.await_args_list[3].kwargs["allow_web_search"] is False
+    assert chat.await_args_list[3].kwargs["search_steps_remaining"] == 0
+    assert result["reply"] == "ここまでしかわからなかったよ"
+
+
+async def test_autonomous_web_search_idle_on_casual_chat(store):
+    chat = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "おはよう！", "reason": "chat"}
+    )
+    executor = mock.AsyncMock(side_effect=AssertionError("executor must not be called"))
+
+    with mock.patch.object(llm.openrouter, "chat_with_history", chat):
+        result = await llm.run_llm(
+            "user-1",
+            "みー",
+            "おはよう",
+            is_reply=False,
+            store=store,
+            audience=Audience("public"),
+            web_search_executor=executor,
+        )
+
+    assert result["reply"] == "おはよう！"
+    assert not result.get("used_web_search")
