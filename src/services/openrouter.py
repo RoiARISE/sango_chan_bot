@@ -211,6 +211,7 @@ async def chat_with_history(
     image_urls: list[str] | None = None,
     convo_context: str = "",
     intent_hint: str = "",
+    reply_context: str = "",
 ) -> dict:
     if not config.LLM_ENABLE:
         # LLM機能無効時の発言
@@ -235,6 +236,14 @@ async def chat_with_history(
 
     if convo_context:
         system_content += f"\n\n# 会話スレッドの進行状況\n- {convo_context}"
+
+    if reply_context:
+        system_content += (
+            "\n\n# 呼び出されたリプライ元の会話（参考情報）\n"
+            "今回のメッセージは以下の公開ノートへのリプライとして送られました。"
+            "文脈の参考として踏まえて返事してください。\n"
+            f"{reply_context}"
+        )
 
     if intent_hint:
         system_content += (

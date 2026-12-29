@@ -287,6 +287,7 @@ async def run_llm(
     has_sensitive_image: bool = False,
     intent_hint: str = "",
     audience: Audience | None = None,
+    reply_context: str = "",
 ) -> dict:
     """
     botから呼び出されるLLM実行関数。
@@ -377,6 +378,7 @@ async def run_llm(
                 image_urls=image_urls,
                 convo_context=convo_context,
                 intent_hint=intent_hint,
+                reply_context=reply_context,
             )
 
             action = result.get("action", "reply")
