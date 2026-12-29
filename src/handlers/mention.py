@@ -8,7 +8,7 @@ from typing import Awaitable, Callable, cast
 from misskey import Misskey
 
 from .. import config, intents, responses, utils
-from ..services import image_utils, llm, speedtest
+from ..services import image_utils, llm, speedtest, web_search
 from ..stores.user_store import UserStore
 from ..utils import create_mention_string
 
@@ -70,6 +70,29 @@ _USER_INTRO_AMBIGUOUS_CONTEXT = (
     "誰のことか「@」付きのユーザーIDなどで教えてほしい旨をさんごらしく返してください。"
 )
 
+# Web検索の起動パターンとフォールバック文言
+_WEB_SEARCH_COMMAND_PATTERNS = (
+    re.compile(r"^(?:検索\s*[:：]|/search(?=\s|$)|search\s*[:：])\s*(?P<query>.*)$", re.IGNORECASE | re.DOTALL),
+    re.compile(r"^検索\s+(?P<query>.+)$", re.DOTALL),
+)
+_WEB_SEARCH_NATURAL_PATTERNS = (
+    re.compile(
+        r"^(?:ねえ|ねぇ|あの|ちょっと)?[\s、。]*(?P<query>.+?)\s*(?:について|のことを|を|って)\s*"
+        r"(?:調べて|しらべて|検索して|ググって|ぐぐって)(?:ほしい|欲しい|くれ|ください|みて|くれる|もらえる|ね|よ)?[\s？?！!。]*$"
+    ),
+    re.compile(
+        r"^(?:ねえ|ねぇ|あの|ちょっと)?[\s、。]*(?P<query>.+?)\s*"
+        r"(?:調べて|しらべて|検索して|ググって|ぐぐって)(?:ほしい|欲しい|くれ|ください|みて|くれる|もらえる|ね|よ)?[\s？?！!。]*$"
+    ),
+)
+_WEB_SEARCH_IGNORED_QUERIES = frozenset({
+    "これ", "それ", "あれ", "さっきの", "ここ", "そこ", "あそこ", "どれ", "なに", "何",
+})
+_WEB_SEARCH_EMPTY_QUERY_REPLY = "なにを調べればいいのかな……？"
+_WEB_SEARCH_COOLDOWN_REPLY = "さっき調べたばかりだから、もう少し時間をおいてね……"
+_WEB_SEARCH_DAILY_LIMIT_REPLY = "今日はたくさん調べ物したから、また明日にしてほしいな……"
+_WEB_SEARCH_ERROR_REPLY = "ごめんね、今うまく調べられなかったみたい……少し経ってから試してみて？"
+
 
 def _sanitize_mentions(text: str) -> str:
     """返信や参考テキストに含まれる @ を無害化し、意図しないメンション通知を防ぐ。"""
@@ -119,6 +142,8 @@ class MentionHandler:
         self._todo_lock = asyncio.Lock()
         # user_id -> (判定時刻, nobot かどうか)
         self._nobot_cache: dict[str, tuple[float, bool]] = {}
+        # Web検索コスト保護用のレートリミッタ
+        self._web_search_limiter = web_search.WebSearchRateLimiter()
 
     @staticmethod
     def _reply_audience_kwargs(note: dict) -> dict:
@@ -853,10 +878,14 @@ class MentionHandler:
         # my_username が未設定の場合（主にテスト）、先頭の呼び出しメンションだけを状況に応じて除外
         leading = re.match(r"^\s*(@[A-Za-z0-9_]+(?:@[A-Za-z0-9.-]+)?)\s+", cleaned)
         if leading:
-            rest = cleaned[leading.end():]
-            # 先頭メンションを除いた残り自体が紹介パターンに一致するなら、先頭は Bot 宛てとみなす
-            if any(p.search(rest) for p, _ in _USER_INTRO_PATTERNS):
-                return rest.strip()
+            rest = cleaned[leading.end():].strip()
+            # 先頭メンションを除いた残り自体が紹介または検索パターンに一致するなら、先頭は Bot 宛てとみなす
+            if (
+                any(p.search(rest) for p, _ in _USER_INTRO_PATTERNS)
+                or any(p.match(rest) for p in _WEB_SEARCH_COMMAND_PATTERNS)
+                or any(p.match(rest) for p in _WEB_SEARCH_NATURAL_PATTERNS)
+            ):
+                return rest
         return cleaned
 
     def _extract_user_intro_query(self, text: str) -> dict | None:
@@ -1054,6 +1083,66 @@ class MentionHandler:
 
         return "\n".join(lines)
 
+    def _extract_web_search_query(self, text: str) -> tuple[str | None, bool]:
+        """本文から Web 検索クエリとコマンド形式かどうかのフラグを抽出する。
+
+        該当しなければ ``(None, False)``、コマンド形式だがクエリ空なら ``("", True)`` を返す。
+        """
+        body = self._strip_bot_mention(text)
+        if not body:
+            return None, False
+
+        for pattern in _WEB_SEARCH_COMMAND_PATTERNS:
+            match = pattern.match(body)
+            if match:
+                raw_query = (match.group("query") or "").strip().strip("「」『』\"'‘’“”").strip()
+                if not raw_query:
+                    return "", True
+                if len(raw_query) <= 1 or len(raw_query) > config.WEB_SEARCH_MAX_QUERY_LENGTH:
+                    return None, False
+                if raw_query in _WEB_SEARCH_IGNORED_QUERIES:
+                    return None, False
+                return raw_query, True
+
+        for pattern in _WEB_SEARCH_NATURAL_PATTERNS:
+            match = pattern.match(body)
+            if match:
+                raw_query = (match.group("query") or "").strip().strip("「」『』\"'‘’“”").strip()
+                if not raw_query or len(raw_query) <= 1 or len(raw_query) > config.WEB_SEARCH_MAX_QUERY_LENGTH:
+                    return None, False
+                if raw_query in _WEB_SEARCH_IGNORED_QUERIES:
+                    return None, False
+                return raw_query, False
+
+        return None, False
+
+    async def _resolve_web_search_context(self, note: dict) -> tuple[str, str | None]:
+        """Web 検索リクエストを検知・レート制限チェック・実行し、(context, direct_reply) を返す。"""
+        if not config.WEB_SEARCH_ENABLE or not config.TAVILY_API_KEY or not config.LLM_ENABLE:
+            return "", None
+
+        query, is_command = self._extract_web_search_query(note.get("text") or "")
+        if query is None:
+            return "", None
+
+        if is_command and not query:
+            return "", _WEB_SEARCH_EMPTY_QUERY_REPLY
+
+        user_id = note["user"]["id"]
+        is_admin = bool(self._admin_id and user_id == self._admin_id)
+        blocked = await self._web_search_limiter.check(user_id, is_admin=is_admin)
+        if blocked == "cooldown":
+            return "", _WEB_SEARCH_COOLDOWN_REPLY
+        if blocked == "daily_limit":
+            return "", _WEB_SEARCH_DAILY_LIMIT_REPLY
+
+        results = await web_search.search_web(query)
+        if results is None:
+            return "", _WEB_SEARCH_ERROR_REPLY
+
+        await self._web_search_limiter.record_success(user_id, is_admin=is_admin)
+        return web_search.format_search_context(query, results), None
+
     async def _handle_intent(
         self,
         note: dict,
@@ -1126,10 +1215,20 @@ class MentionHandler:
                     image_urls = parent_images
                     has_sensitive = parent_sensitive
 
-            # FF内ユーザー紹介の単発参考コンテキストを解決（既存インテント時は無効）
+            # FF内ユーザー紹介・Web検索の単発参考コンテキストを解決（既存インテント時は無効）
             user_intro_context = ""
+            web_search_context = ""
             if not intent_hint:
                 user_intro_context = await self._resolve_user_intro_context(note)
+                if not user_intro_context:
+                    web_search_context, search_direct_reply = await self._resolve_web_search_context(note)
+                    if search_direct_reply is not None:
+                        try:
+                            await asyncio.to_thread(self._msk.notes_reactions_delete, note_id=note["id"])
+                        except Exception:
+                            pass
+                        await self._send_reply(note, text=search_direct_reply)
+                        return
 
             # 画像URLはローカルで取得せず、検証したうえでAPIにそのまま渡す
             validated_image_urls = None
@@ -1148,6 +1247,7 @@ class MentionHandler:
                 audience=audience,
                 reply_context=reply_context,
                 user_intro_context=user_intro_context,
+                web_search_context=web_search_context,
             )
 
             action = result.get("action", "reply")
@@ -1187,7 +1287,7 @@ class MentionHandler:
 
             else:
                 # 通常返信 (action == "reply")
-                if user_intro_context and reply_text:
+                if (user_intro_context or web_search_context) and reply_text:
                     reply_text = _sanitize_mentions(reply_text)
                 if reaction:
                     try:

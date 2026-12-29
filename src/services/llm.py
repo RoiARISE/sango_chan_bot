@@ -289,6 +289,7 @@ async def run_llm(
     audience: Audience | None = None,
     reply_context: str = "",
     user_intro_context: str = "",
+    web_search_context: str = "",
 ) -> dict:
     """
     botから呼び出されるLLM実行関数。
@@ -381,6 +382,7 @@ async def run_llm(
                 intent_hint=intent_hint,
                 reply_context=reply_context,
                 user_intro_context=user_intro_context,
+                web_search_context=web_search_context,
             )
 
             action = result.get("action", "reply")

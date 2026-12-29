@@ -1400,3 +1400,186 @@ async def test_user_intro_ignores_bot_self_and_generic_terms(msk, store, monkeyp
         await fakes.wait_until(lambda: run_llm.await_count == 1)
 
     assert run_llm.await_args.kwargs["user_intro_context"] == ""
+
+
+# ---------------------------------------------------------------------------
+# Web search (Issue #35 item 2)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "enable,api_key",
+    [
+        (False, "tvly-key"),
+        (True, ""),
+    ],
+)
+async def test_web_search_disabled_or_missing_key_skips_search(
+    msk, store, monkeypatch, enable, api_key
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_ENABLE", enable)
+    monkeypatch.setattr(mention.config, "TAVILY_API_KEY", api_key)
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    search_mock = mock.AsyncMock(side_effect=AssertionError("search_web must not be called"))
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "うーん", "reason": "ok"}
+    )
+
+    with mock.patch.object(mention.web_search, "search_web", search_mock), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango 検索: Python 3.14"))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["web_search_context"] == ""
+
+
+@pytest.mark.parametrize(
+    "text,expected_query",
+    [
+        ("@sango 検索: Python 3.14", "Python 3.14"),
+        ("@sango 検索：東京の天気", "東京の天気"),
+        ("@sango /search Misskey 最新版", "Misskey 最新版"),
+        ("@sango 東京の天気について調べて", "東京の天気"),
+        ("@sango ラーメンを検索して！", "ラーメン"),
+        ("@sango Python 3.14を調べてほしい", "Python 3.14"),
+    ],
+)
+async def test_web_search_triggers_and_sanitizes_reply_mentions(
+    msk, store, monkeypatch, text, expected_query
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_ENABLE", True)
+    monkeypatch.setattr(mention.config, "TAVILY_API_KEY", "tvly-test")
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    search_mock = mock.AsyncMock(
+        return_value=[
+            mention.web_search.SearchResult(
+                title="公式情報",
+                content="新しいリリース情報です",
+                url="https://example.com/release",
+            )
+        ]
+    )
+    run_llm = mock.AsyncMock(
+        return_value={
+            "action": "reply",
+            "reaction": "🔍",
+            "reply": "調べたよ、@someone 新しいリリースが出てるみたい",
+            "reason": "search",
+        }
+    )
+
+    with mock.patch.object(mention.web_search, "search_web", search_mock), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text=text))
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 1)
+
+    search_mock.assert_awaited_once_with(expected_query)
+    ctx = run_llm.await_args.kwargs["web_search_context"]
+    assert expected_query in ctx
+    assert "新しいリリース情報です" in ctx
+    assert "https://example.com/release" not in ctx
+
+    sent_text = msk.created_notes()[-1]["text"]
+    assert "@\u200bsomeone" in sent_text
+    assert "@someone" not in sent_text
+
+
+async def test_web_search_empty_command_asks_for_query_without_calling_api_or_llm(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_ENABLE", True)
+    monkeypatch.setattr(mention.config, "TAVILY_API_KEY", "tvly-test")
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    search_mock = mock.AsyncMock(side_effect=AssertionError("search_web must not be called"))
+    run_llm = mock.AsyncMock(side_effect=AssertionError("run_llm must not be called"))
+
+    with mock.patch.object(mention.web_search, "search_web", search_mock), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango 検索:"))
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 1)
+
+    assert msk.created_notes()[-1]["text"] == mention._WEB_SEARCH_EMPTY_QUERY_REPLY
+
+
+async def test_web_search_ignores_demonstrative_only_queries(msk, store, monkeypatch):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_ENABLE", True)
+    monkeypatch.setattr(mention.config, "TAVILY_API_KEY", "tvly-test")
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    search_mock = mock.AsyncMock(side_effect=AssertionError("search_web must not be called"))
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "どれのこと？", "reason": "ok"}
+    )
+
+    with mock.patch.object(mention.web_search, "search_web", search_mock), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(user_id="user-1", text="@sango これ調べて"))
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    assert run_llm.await_args.kwargs["web_search_context"] == ""
+
+
+async def test_web_search_rate_limits_and_error_does_not_consume_quota(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_ENABLE", True)
+    monkeypatch.setattr(mention.config, "TAVILY_API_KEY", "tvly-test")
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_USER_COOLDOWN_SECONDS", 60.0)
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_DAILY_LIMIT", 1)
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "調べたよ", "reason": "ok"}
+    )
+
+    # 1) API失敗時はエラー返信し、枠を消費しない
+    with mock.patch.object(mention.web_search, "search_web", mock.AsyncMock(return_value=None)), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(nid="n1", user_id="user-1", text="@sango 検索: Python"))
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 1)
+
+    assert msk.created_notes()[-1]["text"] == mention._WEB_SEARCH_ERROR_REPLY
+    run_llm.assert_not_awaited()
+
+    # 2) 成功すれば1回分消費
+    ok_results = [mention.web_search.SearchResult(title="Py", content="説明")]
+    with mock.patch.object(mention.web_search, "search_web", mock.AsyncMock(return_value=ok_results)), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(nid="n2", user_id="user-1", text="@sango 検索: Python"))
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 2)
+
+    assert run_llm.await_count == 1
+
+    # 3) 同一ユーザーはクールダウンで弾かれる
+    with mock.patch.object(
+        mention.web_search, "search_web", mock.AsyncMock(side_effect=AssertionError("must not run"))
+    ), mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(nid="n3", user_id="user-1", text="@sango 検索: Rust"))
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 3)
+
+    assert msk.created_notes()[-1]["text"] == mention._WEB_SEARCH_COOLDOWN_REPLY
+
+    # 4) 別ユーザーは日次上限(1回)で弾かれる
+    with mock.patch.object(
+        mention.web_search, "search_web", mock.AsyncMock(side_effect=AssertionError("must not run"))
+    ), mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(nid="n4", user_id="user-2", text="@sango 検索: Go"))
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 4)
+
+    assert msk.created_notes()[-1]["text"] == mention._WEB_SEARCH_DAILY_LIMIT_REPLY
+
+    # 5) 管理者は上限・クールダウン対象外で実行できる
+    with mock.patch.object(mention.web_search, "search_web", mock.AsyncMock(return_value=ok_results)), \
+         mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler._handle_llm(fakes.note(nid="n5", user_id="admin-id", text="@sango 検索: Go"))
+        await fakes.wait_until(lambda: len(msk.created_notes()) == 5)
+
+    assert run_llm.await_count == 2
