@@ -1719,7 +1719,7 @@ async def test_custom_emoji_short_message_passes_image_and_sanitizes_reaction(
 
         # 2) LLM が存在しない :hallucinated: を返したら ❤️ にフォールバック
         await handler._handle_llm(
-            fakes.note(nid="e2", user_id="user-1", text="@sango " + "あ" * 25 + " :blob_03:")
+            fakes.note(nid="e2", user_id="user-1", text="@sango " + "あ" * 55 + " :blob_03:")
         )
         await fakes.wait_until(lambda: len(msk.created_notes()) == 2)
 
@@ -1732,7 +1732,7 @@ async def test_custom_emoji_short_message_passes_image_and_sanitizes_reaction(
     assert "画像そのものの見た目・表情・文字を優先" in first_kwargs["emoji_context"]
     assert "- :blob_03: — 布団にくるまる猫" in first_kwargs["reaction_emoji_palette"]
 
-    # 2通目は20文字超の長文なので絵文字画像認識を発動しない
+    # 2通目は50文字超の長文なので絵文字画像認識を発動しない
     second_kwargs = run_llm.await_args_list[1].kwargs
     assert second_kwargs["image_urls"] is None
     assert second_kwargs["image_retry_on_error"] is False

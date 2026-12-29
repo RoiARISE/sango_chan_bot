@@ -191,7 +191,8 @@ def test_token_extraction_short_message_check_and_svg_exclusion(tmp_path):
 
     assert emoji_catalog.is_short_emoji_message(":blob_03:") is True
     assert emoji_catalog.is_short_emoji_message("おつかれ :blob_03:！") is True
-    assert emoji_catalog.is_short_emoji_message("あ" * 21 + " :blob_03:") is False
+    assert emoji_catalog.is_short_emoji_message("あ" * 50 + " :blob_03:") is True
+    assert emoji_catalog.is_short_emoji_message("あ" * 51 + " :blob_03:") is False
     assert emoji_catalog.is_short_emoji_message("普通の文章") is False
 
     catalog = emoji_catalog.EmojiCatalog(
