@@ -9,6 +9,7 @@ from misskey import Misskey
 
 from .. import config, intents, responses, utils
 from ..services import image_utils, llm, speedtest, web_search
+from ..services.note_poster import NotePoster
 from ..stores.user_store import UserStore
 from ..utils import create_mention_string
 
@@ -138,6 +139,7 @@ class MentionHandler:
         self._admin_id = admin_id
         self._cleanup_callback = cleanup_callback
         self._my_username = (my_username or "").lstrip("@").strip().lower()
+        self._note_poster = NotePoster(msk, my_id=getattr(store, "_my_id", None))
         self._todo_stop_events: dict[str, asyncio.Event] = {}
         # 同時実行数の確認と登録を競合させない
         self._todo_lock = asyncio.Lock()
@@ -156,51 +158,10 @@ class MentionHandler:
         return params
 
     def _get_reply_kwargs(self, note: dict, text: str, **kwargs) -> dict:
-        vis, forced = utils.reply_audience(note)
-        # 本文が空または空白のみの場合はフォールバック
-        clean_text = text if (text and str(text).strip()) else "……？"
-
-        # 文字数制限（Misskeyの上限は3000文字）
-        max_chars = 3000
-        trunc_notice = "\n\n（※文字数制限のため途中までを表示しています）"
-        if len(clean_text) > max_chars:
-            allowed_len = max_chars - len(trunc_notice)
-            clean_text = clean_text[:allowed_len] + trunc_notice
-            logger.warning("返信テキストが文字数上限(%d)を超えたため切り詰めました (元: %d文字)", max_chars, len(text))
-
-        params: dict = {
-            "text": clean_text,
-            "reply_id": note["id"],
-            "visibility": vis,
-            **kwargs,
-        }
-        # CW は Misskey 側で返信に引き継がれないため、こちらで複製する
-        cw = note.get("cw")
-        if cw:
-            params["cw"] = cw
-        if vis == "specified":
-            audience = utils.Audience.from_note(note, getattr(self._store, "_my_id", None))
-            recipients = set(audience.recipients)
-            if forced:
-                recipients.update(forced)
-            params["visible_user_ids"] = sorted(recipients)
-        return params
+        return self._note_poster.build_reply_params(note, text, **kwargs)
 
     async def _send_reply(self, note: dict, text: str, **kwargs) -> dict:
-        params = self._get_reply_kwargs(note, text=text, **kwargs)
-        logger.info(
-            "返信ノート送信: text=%r (長さ: %d), reply_id=%s, visibility=%s, visible_user_ids=%s",
-            params["text"][:30] + "..." if len(params["text"]) > 30 else params["text"],
-            len(params["text"]),
-            params.get("reply_id"),
-            params.get("visibility"),
-            params.get("visible_user_ids"),
-        )
-        try:
-            return await asyncio.to_thread(self._msk.notes_create, **params)
-        except Exception as e:
-            logger.error("notes_create 失敗: params=%s, error=%s", params, e, exc_info=True)
-            raise
+        return await self._note_poster.reply(note, text, **kwargs)
 
 
     async def handle(self, note: dict) -> None:
