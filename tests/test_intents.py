@@ -76,7 +76,11 @@ def test_time_intent_hint_contains_the_current_time():
     assert re.search(r"\d{2}:\d{2}:\d{2}", intent.build_hint())
 
 
-def test_help_intent_matches_various_phrases():
+def test_help_intent_matches_various_phrases(monkeypatch):
+    monkeypatch.setattr(intents.config, "WEB_SEARCH_ENABLE", True)
+    monkeypatch.setattr(intents.config, "TAVILY_API_KEY", "test-key")
+    monkeypatch.setattr(intents.config, "FF_USER_INTRO_ENABLE", True)
+    monkeypatch.setattr(intents.config, "CUSTOM_EMOJI_ENABLE", True)
     phrases = (
         "@bot 何ができるの？",
         "@bot なにができる？",
@@ -91,8 +95,29 @@ def test_help_intent_matches_various_phrases():
         assert intent.fixed is False, phrase
         hint = intent.build_hint()
         assert "機能" in hint
+        assert "Web検索" in hint
         fallback = intent.render_fallback("user")
         assert "ダイスロール" in fallback
         assert "あだ名" in fallback
-        assert "回線速度" in fallback
+        assert "Web検索" in fallback
+        assert "お友達の紹介" in fallback
+        assert "カスタム絵文字" in fallback
+        assert "回線速度" not in fallback
+
+
+def test_self_intro_fixes_instance_typo():
+    intro = intents.find_intent("@bot 自己紹介")
+    assert intro is not None
+    fallback = intro.render_fallback("user")
+    assert "3.5Mbps.net" in fallback
+    assert "3.SMbps.net" not in fallback
+
+
+def test_greeting_intents_do_not_hijack_questions_or_search():
+    assert intents.find_intent("@bot こんにちは！") is not None
+    assert intents.find_intent("@bot-user.1@3.5mbps.net こんにちは〜") is not None
+    assert intents.find_intent("@bot こんにちは、今日の天気調べて") is None
+    assert intents.find_intent("@bot こんにちは、アリスさんってどんな人？") is None
+    assert intents.find_intent("@bot はじめまして！おすすめの本ある？") is None
+    assert intents.find_intent("@bot にゃーんって言ってみた") is None
 

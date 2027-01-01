@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Callable
 
-from . import responses
+from . import config, responses, utils
 
 
 @dataclass(frozen=True)
@@ -37,21 +37,64 @@ class Intent:
         return self.fallback
 
 
+def _build_capabilities_hint() -> str:
+    items = [
+        "おしゃべりや雑談（画像やリプライ元の会話も読める）",
+        "ダイスロール",
+        "あだ名の記憶",
+        "Todoリマインダー",
+        "現在時刻の案内",
+    ]
+    if config.WEB_SEARCH_ENABLE and config.TAVILY_API_KEY:
+        items.append("Web検索（最新情報や天気などの調べもの）")
+    if config.FF_USER_INTRO_ENABLE:
+        items.append("FF内の仲間の紹介")
+    if config.CUSTOM_EMOJI_ENABLE:
+        items.append("カスタム絵文字の理解とリアクション")
+    return (
+        f"さんごができる機能（{'、'.join(items)}）を聞かれている。"
+        "キャラクター設定に沿って、できることを親切かつ可愛らしく紹介する"
+        "（管理者専用コマンドは一般向けには案内しない）"
+    )
+
+
+def _build_capabilities_fallback(_name: str) -> str:
+    lines = [
+        "わたしができること、紹介するね",
+        "",
+        "・おしゃべりや雑談（画像やリプライ元の会話も見れるよ）",
+        "・ダイスロール（「1d100」や「2d6」って言ってね）",
+        "・あだ名の登録（「〇〇って呼んで」って言ってね）",
+        "・Todoリマインダー（「todo: 〇〇」って言ってね）",
+        "・今の時間（「今何時？」って聞いてね）",
+    ]
+    if config.WEB_SEARCH_ENABLE and config.TAVILY_API_KEY:
+        lines.append("・Web検索（気になる最新情報や天気を調べられるよ）")
+    if config.FF_USER_INTRO_ENABLE:
+        lines.append("・お友達の紹介（FFの人の「〇〇ってどんな人？」に答えられるよ）")
+    if config.CUSTOM_EMOJI_ENABLE:
+        lines.append("・カスタム絵文字の理解とリアクション")
+    lines.extend(["", "……こんな感じかな。気軽に話しかけてね"])
+    return "\n".join(lines)
+
+
 INTENTS: tuple[Intent, ...] = (
     Intent(
         ("はじめまして",),
         "初対面の挨拶をされた。親しみを込めて挨拶を返す",
         "はじめまして、わたしを見つけてくれてありがとう。これからよろしくね",
+        command_only=True,
     ),
     Intent(
         ("こんにちは",),
         "挨拶をされた。自然に挨拶を返す",
         "こんにちは、どうしたの？",
+        command_only=True,
     ),
     Intent(
         ("自己紹介", "あなたは？"),
         "さんご自身の自己紹介を求められている。キャラクター設定に沿って答え、相手のことも聞く",
-        "わたしはここ「3.SMbps.net」の看板娘、さんごです。……看板娘は自称だけどね\n"
+        "わたしはここ「3.5Mbps.net」の看板娘、さんごです。……看板娘は自称だけどね\n"
         "あなたのことも、さんごに教えて欲しいな",
     ),
     Intent(
@@ -63,21 +106,8 @@ INTENTS: tuple[Intent, ...] = (
             "機能一覧",
             "ヘルプ",
         ),
-        (
-            "さんごができる機能（おしゃべりや画像への反応、ダイスロール、あだ名の記憶、"
-            "回線速度の計測、Todoリマインダー、現在時刻など）を聞かれている。"
-            "キャラクター設定に沿って、できることを親切かつ可愛らしく紹介する"
-        ),
-        (
-            "わたしができること、紹介するね\n\n"
-            "・おしゃべりや雑談（画像も見れるよ）\n"
-            "・ダイスロール（「1d100」や「2d6」って言ってね）\n"
-            "・あだ名の登録（「〇〇って呼んで」って言ってね）\n"
-            "・回線速度の計測（「回線速度 計測」って言ってね）\n"
-            "・Todoリマインダー（「todo: 〇〇」って言ってね）\n"
-            "・今の時間（「今何時？」って聞いてね）\n\n"
-            "……こんな感じかな。気軽に話しかけてね"
-        ),
+        _build_capabilities_hint,
+        _build_capabilities_fallback,
     ),
     Intent(
         ("よしよし", "なでなで"),
@@ -89,6 +119,7 @@ INTENTS: tuple[Intent, ...] = (
         "猫の鳴き声で話しかけられた。猫らしく返す",
         "にゃ〜ん",
         fixed=True,
+        command_only=True,
     ),
     Intent(
         ("罵って",),
@@ -99,12 +130,14 @@ INTENTS: tuple[Intent, ...] = (
         ("さんごちゃん？",),
         "さんごを呼びかけられている。どうしたのか聞く",
         lambda name: f"どうしたの？ {name}さん",
+        command_only=True,
     ),
     Intent(
         ("さんごちゃーん", "さんごちゃ〜ん"),
         "さんごを甘えた調子で呼ばれている。気の抜けた返事をする",
         "は〜い",
         fixed=True,
+        command_only=True,
     ),
     Intent(
         ("今何時", "いまなんじ"),
@@ -135,12 +168,12 @@ INTENTS: tuple[Intent, ...] = (
 
 def find_intent(text: str) -> Intent | None:
     """本文に含まれる最初の意図を返す。該当がなければ None"""
-    cleaned = re.sub(r'\+LLM|@\w+(?:@[\w.]+)?', '', text).strip()
+    cleaned = utils.strip_mentions_and_llm_tag(text)
     for intent in INTENTS:
         for keyword in intent.keywords:
             if intent.command_only:
                 if re.fullmatch(
-                    rf"{re.escape(keyword)}[\s？?！!。、]*", cleaned, re.IGNORECASE
+                    rf"{re.escape(keyword)}[\s？?！!。、…~〜ー]*", cleaned, re.IGNORECASE
                 ):
                     return intent
             elif intent.word_boundary:

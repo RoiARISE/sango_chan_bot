@@ -264,6 +264,20 @@ def test_parse_llm_response_marks_fallback():
     assert parsed["reaction"] == "❤️"
 
 
+def test_parse_llm_response_guards_broken_json_from_raw_posting():
+    truncated_with_reply = '{"action": "reply", "reaction": "❤️", "reply": "おやすみ！", "reason": "途切れ'
+    salvaged = openrouter._parse_llm_response(truncated_with_reply)
+    assert salvaged["action"] == "reply"
+    assert salvaged["reply"] == "おやすみ！"
+    assert salvaged["reason"] == "json_partial_salvage"
+
+    unrecoverable = '{"action": "reply", "reply": "途中で途切れた'
+    fallback = openrouter._parse_llm_response(unrecoverable)
+    assert fallback["reason"] == "empty_content"
+    assert "{" not in fallback["reply"]
+    assert '"action"' not in fallback["reply"]
+
+
 def test_normalize_response_dict_sanitizes_values():
     assert openrouter._normalize_response_dict({"action": "REPLY", "reply": " やあ "}) == {
         "action": "reply",

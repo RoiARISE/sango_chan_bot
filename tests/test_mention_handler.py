@@ -2082,3 +2082,91 @@ async def test_short_animated_emoji_mention_attaches_contact_sheet_and_animation
     kwargs = run_llm.await_args.kwargs
     assert kwargs["image_urls"] == ["data:image/png;base64,FASTBEAR"]
     assert "高速ループ" in kwargs["emoji_context"]
+
+
+async def test_casual_chat_does_not_hijack_follow_unfollow_nickname_or_dice(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    store.ensure_user("user-1", "alice", "アリス")
+    store.set_nickname("user-1", "ありす", "alice")
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "なるほどね", "reason": "ok"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        for idx, body in enumerate([
+            "@sango 友達にフォロー解除してって言われたんだよね",
+            "@sango フォローしてくれてありがとう！",
+            "@sango 妹をみーって呼んでるの？",
+            "@sango R2D2ってかわいいよね",
+            "@sango https://example.com/1d6 見てみて",
+        ]):
+            await handler.handle(fakes.note(nid=f"safe-{idx}", user_id="user-1", text=body))
+        await fakes.wait_until(lambda: run_llm.await_count == 5)
+
+    # フォロー解除もニックネーム上書きもダイス誤爆も起きていない
+    assert all(name != "following_delete" for name, _ in msk.calls)
+    assert store.get("user-1")["nickname"] == "ありす"
+
+
+async def test_greeting_plus_search_reaches_llm_without_intent_lockout(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    monkeypatch.setattr(mention.config, "WEB_SEARCH_ENABLE", True)
+    monkeypatch.setattr(mention.config, "TAVILY_API_KEY", "test-key")
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "🔍", "reply": "調べたよ", "reason": "ok"}
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm):
+        await handler.handle(
+            fakes.note(nid="gs-1", user_id="user-1", text="@sango こんにちは、今日の天気調べて")
+        )
+        await fakes.wait_until(lambda: run_llm.await_count == 1)
+
+    kwargs = run_llm.await_args.kwargs
+    assert kwargs["intent_hint"] == ""
+    assert kwargs["web_search_executor"] is not None
+
+
+async def test_todo_uppercase_done_synonyms_and_quiet_hours(msk, store):
+    from datetime import datetime
+
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+
+    # 深夜 04:00 に当たる遅延は 08:00〜08:15 へ繰り延べられる
+    now_2am = datetime(2027, 1, 2, 2, 0, 0)
+    with mock.patch.object(mention.random, "randint", return_value=300):
+        shifted = mention._compute_todo_delay(now=now_2am, raw_delay=7200)
+    # 02:00 + 6h05m = 08:05 -> 21900秒
+    assert shifted == 6 * 3600 + 300
+
+    # 昼間 12:00 + 1時間 = 13:00 はそのまま
+    now_noon = datetime(2027, 1, 2, 12, 0, 0)
+    assert mention._compute_todo_delay(now=now_noon, raw_delay=3600) == 3600
+
+    # 大文字 TODO: で起動する
+    async def immediate(_awaitable, timeout=None):
+        _awaitable.close()
+        return None
+
+    with mock.patch.object(mention.asyncio, "wait_for", immediate), \
+         mock.patch.object(mention, "_compute_todo_delay", return_value=1):
+        await handler.handle(fakes.note(nid="t-upper", user_id="user-1", text="@sango TODO: 牛乳を買う"))
+    assert ("notes_reactions_create", {"note_id": "t-upper", "reaction": "👍"}) in msk.calls
+
+    # 「終わった」「完了」でも停止できる
+    event = mention.asyncio.Event()
+    event.owner_id = "user-1"
+    handler._todo_stop_events["rem-2"] = event
+    await handler.handle(
+        fakes.note(nid="done-2", user_id="user-1", text="@sango 終わったよ！", replyId="rem-2")
+    )
+    assert event.is_set()
+    assert "お疲れさま" in msk.created_notes()[-1]["text"]

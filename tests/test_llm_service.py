@@ -224,7 +224,8 @@ async def test_llm_errors_remove_the_pending_user_message():
         result = await llm.run_llm("user-1", "みー", "こんにちは")
 
     assert result["reason"] == "run_llm_exception"
-    assert "upstream down" in result["reply"]
+    assert "upstream down" not in result["reply"]
+    assert "調子が悪い" in result["reply"]
     assert llm.user_memories["user-1"] == []
 
 

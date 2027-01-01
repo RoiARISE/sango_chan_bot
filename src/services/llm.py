@@ -561,12 +561,13 @@ async def run_llm(
                 _reset_history(user_id)
 
             return result
-        except Exception as e:
+        except Exception:
+            logger.error("[%s] LLM処理中に予期しないエラーが発生しました", user_name, exc_info=True)
             if user_memories.get(user_id):
                 _drop_last_turn(user_id)
             return {
                 "action": "reply",
                 "reaction": "⚠️",
-                "reply": f"ごめん、LLMでエラーが起きちゃったみたい…\n`{e}`",
+                "reply": "ごめん、いまちょっと調子が悪いみたい……少し時間をおいてまた話しかけてね",
                 "reason": "run_llm_exception",
             }
