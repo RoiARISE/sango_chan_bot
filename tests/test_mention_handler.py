@@ -2170,3 +2170,145 @@ async def test_todo_uppercase_done_synonyms_and_quiet_hours(msk, store):
     )
     assert event.is_set()
     assert "お疲れさま" in msk.created_notes()[-1]["text"]
+
+
+async def test_self_reply_cache_miss_hydrates_parent_context_and_tracks_thread(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+
+    # 1) 時報などの自己単独ノートへの返信（キャッシュミス）→ 親文脈が復元される
+    msk.parent_note = {
+        "id": "signal-19",
+        "userId": msk.my_id,
+        "user": {"id": msk.my_id, "username": "sango", "name": "さんご"},
+        "visibility": "public",
+        "text": "もうすぐ夜ごはんの時間だね。何が食べたいとか、ある？",
+    }
+    chat = mock.AsyncMock(
+        side_effect=[
+            {"action": "reply", "reaction": "🍛", "reply": "カレーいいね！", "reason": "ok"},
+            {"action": "reply", "reaction": "❤️", "reply": "甘口が好きなんだ", "reason": "ok"},
+        ]
+    )
+    orig_create = msk.notes_create
+    created_ids = ["sango-reply-1", "sango-reply-2"]
+
+    def fake_create(**kwargs):
+        orig_create(**kwargs)
+        nid = created_ids.pop(0)
+        return {"createdNote": {"id": nid}}
+
+    msk.notes_create = fake_create
+
+    with mock.patch.object(mention.llm.openrouter, "chat_with_history", chat):
+        await handler._handle_llm(
+            fakes.note(nid="u1", user_id="user-1", text="@sango カレー！", replyId="signal-19")
+        )
+        await fakes.wait_until(lambda: chat.await_count == 1)
+
+        # 2) 続けて sango-reply-1 に返信 → 同一スレッドのキャッシュヒットで履歴継続（reply_context 再取得なし）
+        msk.parent_note = {
+            "id": "sango-reply-1",
+            "userId": msk.my_id,
+            "user": {"id": msk.my_id, "username": "sango", "name": "さんご"},
+            "visibility": "public",
+            "text": "カレーいいね！",
+        }
+        await handler._handle_llm(
+            fakes.note(nid="u2", user_id="user-1", text="@sango 甘口派なんだよね", replyId="sango-reply-1")
+        )
+        await fakes.wait_until(lambda: chat.await_count == 2)
+
+    first_kwargs = chat.await_args_list[0].kwargs
+    assert "[さんご]: もうすぐ夜ごはんの時間だね。何が食べたいとか、ある？" in first_kwargs["reply_context"]
+    assert "言葉で返信" in first_kwargs["convo_context"]
+
+    second_msgs = chat.await_args_list[1].args[0]
+    second_kwargs = chat.await_args_list[1].kwargs
+    assert any("カレー！" in m["content"] for m in second_msgs)
+    assert second_kwargs["reply_context"] == ""
+
+
+async def test_quote_renote_passes_public_context_and_blocks_private_cw_nobot(
+    msk, store, monkeypatch
+):
+    monkeypatch.setattr(mention.config, "LLM_ENABLE", True)
+    handler = mention.MentionHandler(msk, store, admin_id="admin-id", my_username="sango")
+    run_llm = mock.AsyncMock(return_value=_llm_reply())
+    validate = mock.AsyncMock(return_value=["https://media.example/rainbow.png"])
+
+    # 1) 公開引用リノート（本文＋画像あり）
+    public_rn = fakes.note(
+        nid="q1",
+        user_id="user-1",
+        text="@sango これ見て！",
+        renoteId="orig-1",
+        renote={
+            "id": "orig-1",
+            "userId": "other-1",
+            "user": {"id": "other-1", "username": "alice", "name": "アリス", "description": ""},
+            "visibility": "public",
+            "text": "きれいな虹が出たよ！",
+            "files": [{"type": "image/png", "url": "https://media.example/rainbow.png"}],
+        },
+    )
+    # 2) 非公開(followers)引用リノート → 遮断
+    private_rn = fakes.note(
+        nid="q2",
+        user_id="user-1",
+        text="@sango これ見て！",
+        renoteId="orig-2",
+        renote={
+            "id": "orig-2",
+            "userId": "other-1",
+            "user": {"id": "other-1", "username": "alice", "name": "アリス", "description": ""},
+            "visibility": "followers",
+            "text": "フォロワー限定の秘密",
+        },
+    )
+    # 3) CW付き引用リノート（呼び出し側にCWなし）→ 遮断
+    cw_rn = fakes.note(
+        nid="q3",
+        user_id="user-1",
+        text="@sango これ見て！",
+        renoteId="orig-3",
+        renote={
+            "id": "orig-3",
+            "userId": "other-1",
+            "user": {"id": "other-1", "username": "alice", "name": "アリス", "description": ""},
+            "visibility": "public",
+            "cw": "ネタバレ",
+            "text": "犯人は〇〇",
+        },
+    )
+    # 4) #nobot ユーザーの引用リノート → 遮断
+    nobot_rn = fakes.note(
+        nid="q4",
+        user_id="user-1",
+        text="@sango これ見て！",
+        renoteId="orig-4",
+        renote={
+            "id": "orig-4",
+            "userId": "other-nobot",
+            "user": {"id": "other-nobot", "username": "quiet", "name": "静か", "description": "#nobot"},
+            "visibility": "public",
+            "text": "触らないでね",
+        },
+    )
+
+    with mock.patch.object(mention.llm, "run_llm", run_llm), \
+         mock.patch.object(mention.image_utils, "validate_image_urls", validate):
+        for n in (public_rn, private_rn, cw_rn, nobot_rn):
+            await handler._handle_llm(n)
+        await fakes.wait_until(lambda: run_llm.await_count == 4)
+
+    first = run_llm.await_args_list[0].kwargs
+    assert "[引用元ノート (アリス)]: きれいな虹が出たよ！" in first["reply_context"]
+    assert first["image_urls"] == ["https://media.example/rainbow.png"]
+
+    for idx in (1, 2, 3):
+        kw = run_llm.await_args_list[idx].kwargs
+        assert kw["reply_context"] == ""
+        assert kw["image_urls"] is None

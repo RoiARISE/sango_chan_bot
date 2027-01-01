@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timedelta
 import logging
 import random
@@ -20,6 +21,7 @@ logger = logging.getLogger(__name__)
 # リプライ元の会話ツリーを遡る最大件数と1件あたりの最大文字数
 MAX_REPLY_CONTEXT_DEPTH = 5
 MAX_REPLY_CONTEXT_CHARS_PER_NOTE = 300
+MAX_TRACKED_REPLY_THREADS = 500
 NOBOT_CACHE_TTL = 600.0
 
 # FF内ユーザー紹介のコンテキスト上限・安全定数
@@ -186,8 +188,19 @@ class MentionHandler:
         self._todo_lock = asyncio.Lock()
         # user_id -> (判定時刻, nobot かどうか)
         self._nobot_cache: dict[str, tuple[float, bool]] = {}
+        # bot が送信した返信ノートID -> 会話スレッドID の逆引き（LRU）
+        self._reply_note_to_thread: OrderedDict[str, str] = OrderedDict()
         # Web検索コスト保護用のレートリミッタ
         self._web_search_limiter = web_search.WebSearchRateLimiter()
+
+    def _remember_thread_note(self, note_id: str | None, thread_id: str | None) -> None:
+        """送信した返信ノートIDをスレッドIDへ紐付けて記録する（LRU上限付き）。"""
+        if not note_id or not thread_id:
+            return
+        self._reply_note_to_thread[note_id] = thread_id
+        self._reply_note_to_thread.move_to_end(note_id)
+        while len(self._reply_note_to_thread) > MAX_TRACKED_REPLY_THREADS:
+            self._reply_note_to_thread.popitem(last=False)
 
     def _get_reply_kwargs(self, note: dict, text: str, **kwargs) -> dict:
         return self._note_poster.build_reply_params(note, text, **kwargs)
@@ -1122,6 +1135,87 @@ class MentionHandler:
 
         return "\n".join(lines), parent_images, parent_sensitive
 
+    async def _fetch_renote_context(
+        self,
+        note: dict,
+        current_audience: utils.Audience,
+    ) -> tuple[str, list[str], bool]:
+        """引用リノート（renote / renoteId）の本文と画像を1ホップだけ fail-closed で取得する。"""
+        renote_id = note.get("renoteId")
+        embedded = note.get("renote") if isinstance(note.get("renote"), dict) else None
+        if not renote_id and embedded is None:
+            return "", [], False
+
+        my_id = getattr(self._store, "_my_id", None)
+        caller_id = note["user"]["id"]
+        caller_has_cw = bool(note.get("cw"))
+
+        renote_note: dict | None = None
+        if embedded is not None and "visibility" in embedded:
+            embedded_uid = embedded.get("userId") or (embedded.get("user") or {}).get("id")
+            embedded_aud = utils.Audience.from_note(embedded, my_id)
+            if embedded_uid == my_id:
+                if not embedded_aud.covers(current_audience):
+                    return "", [], False
+            elif not embedded_aud.is_public:
+                return "", [], False
+            if "text" in embedded or "files" in embedded:
+                renote_note = embedded
+
+        if renote_note is None and renote_id:
+            try:
+                fetched = await asyncio.to_thread(self._msk.notes_show, note_id=renote_id)
+            except Exception as e:
+                logger.debug("引用元ノート取得エラー (%s): %s", renote_id, e)
+                return "", [], False
+            if isinstance(fetched, dict):
+                renote_note = fetched
+
+        if not renote_note or not renote_note.get("visibility"):
+            return "", [], False
+
+        renote_user = renote_note.get("user") if isinstance(renote_note.get("user"), dict) else {}
+        renote_uid = renote_note.get("userId") or renote_user.get("id")
+        if not renote_uid:
+            return "", [], False
+
+        renote_audience = utils.Audience.from_note(renote_note, my_id)
+        if renote_uid == my_id:
+            if not renote_audience.covers(current_audience):
+                return "", [], False
+        elif not renote_audience.is_public:
+            return "", [], False
+
+        if renote_note.get("cw") and not caller_has_cw:
+            return "", [], False
+
+        if renote_uid != my_id and renote_uid != caller_id:
+            user_for_check = dict(renote_user)
+            user_for_check.setdefault("id", renote_uid)
+            if await self._is_nobot_user(user_for_check):
+                return "", [], False
+
+        renote_images, renote_sensitive = self._extract_images_from_note(renote_note)
+        speaker = "さんご" if renote_uid == my_id else self._store.get_display_name(renote_uid, renote_user)
+        body = (renote_note.get("text") or "").strip()
+        if not body and renote_images:
+            body = "（画像が添付されています）"
+        if not body:
+            return "", renote_images, renote_sensitive
+
+        if len(body) > MAX_REPLY_CONTEXT_CHARS_PER_NOTE:
+            body = body[:MAX_REPLY_CONTEXT_CHARS_PER_NOTE] + "…"
+        line = f"[引用元ノート ({speaker})]: {body}"
+        my_reaction = (renote_note.get("myReaction") or "").strip()
+        if my_reaction and my_reaction != "💭":
+            reaction_label = (
+                self._emoji_catalog.format_reaction_for_context(my_reaction)
+                if config.CUSTOM_EMOJI_ENABLE
+                else my_reaction
+            )
+            line += f" [さんごのリアクション: {reaction_label}]"
+        return line, renote_images, renote_sensitive
+
     def _strip_bot_mention(self, text: str) -> str:
         """本文から +LLM と Bot 自身への呼び出しメンションを取り除く。"""
         cleaned = re.sub(r"\+LLM", "", text).strip()
@@ -1514,23 +1608,56 @@ class MentionHandler:
             # リプライ先が bot 自身のノートのときだけ会話スレッドを継続する
             is_reply, parent_note = await self._resolve_reply_parent(note)
 
-            # 画像URLおよび第三者ノートへのリプライ時の参考コンテキストを特定
+            parent_id = note.get("replyId")
+            if is_reply and parent_id:
+                mapped_thread = self._reply_note_to_thread.get(parent_id)
+                thread_id: str | None = mapped_thread or str(note.get("threadId") or parent_id)
+            else:
+                raw_tid = note.get("threadId") or note.get("id")
+                thread_id = str(raw_tid) if raw_tid else None
+
+            # 画像URLおよびリプライ元・引用元の参考コンテキストを特定
             image_urls = list(direct_images) if direct_images else []
             has_sensitive = direct_sensitive
-            reply_context = ""
+            reply_context_parts: list[str] = []
 
-            if is_reply and note.get("replyId"):
-                if not image_urls:
-                    image_urls, has_sensitive = await self._fetch_parent_images(
-                        note["replyId"], audience, parent_note=parent_note
+            if is_reply and parent_id:
+                if llm.has_session_history(user_id, thread_id):
+                    if not image_urls:
+                        image_urls, has_sensitive = await self._fetch_parent_images(
+                            parent_id, audience, parent_note=parent_note
+                        )
+                else:
+                    # 時報・独り言・再起動後・react終了後などでキャッシュに無い自己ノート返信は親文脈を復元
+                    hydrated_ctx, parent_images, parent_sensitive = await self._fetch_reply_context(
+                        note, audience, first_parent=parent_note
                     )
-            elif not is_reply and note.get("replyId"):
-                reply_context, parent_images, parent_sensitive = await self._fetch_reply_context(
+                    if hydrated_ctx:
+                        reply_context_parts.append(hydrated_ctx)
+                    if not image_urls and parent_images:
+                        image_urls = parent_images
+                        has_sensitive = parent_sensitive
+            elif not is_reply and parent_id:
+                parent_ctx, parent_images, parent_sensitive = await self._fetch_reply_context(
                     note, audience, first_parent=parent_note
                 )
+                if parent_ctx:
+                    reply_context_parts.append(parent_ctx)
                 if not image_urls and parent_images:
                     image_urls = parent_images
                     has_sensitive = parent_sensitive
+
+            # 引用リノート（renote / renoteId）があれば1ホップで文脈と画像を安全に補完
+            renote_ctx, renote_images, renote_sensitive = await self._fetch_renote_context(
+                note, audience
+            )
+            if renote_ctx:
+                reply_context_parts.append(renote_ctx)
+            if not image_urls and renote_images:
+                image_urls = renote_images
+                has_sensitive = renote_sensitive
+
+            reply_context = "\n".join(reply_context_parts)
 
             # FF内ユーザー紹介・自律Web検索の準備（既存インテント時は無効）
             user_intro_context = ""
@@ -1638,6 +1765,7 @@ class MentionHandler:
                     image_retry_on_error=using_emoji_images,
                     web_search_executor=web_search_executor,
                     web_search_hint=web_search_hint,
+                    thread_id=thread_id,
                 )
             finally:
                 if web_search_finalize is not None:
@@ -1690,12 +1818,16 @@ class MentionHandler:
                         if config.CUSTOM_EMOJI_ENABLE
                         else reaction
                     )
-                    llm.record_last_reaction(user_id, reaction_label, audience)
+                    llm.record_last_reaction(user_id, reaction_label, audience, thread_id=thread_id)
                     try:
                         await asyncio.to_thread(self._msk.notes_reactions_create, note_id=note["id"], reaction=reaction)
                     except Exception:
                         pass
-                await self._send_reply(note, text=reply_text)
+                sent_note = await self._send_reply(note, text=reply_text)
+                if isinstance(sent_note, dict):
+                    created_note = sent_note.get("createdNote", sent_note)
+                    if isinstance(created_note, dict):
+                        self._remember_thread_note(created_note.get("id"), thread_id)
 
         task = asyncio.create_task(process())
         task.add_done_callback(

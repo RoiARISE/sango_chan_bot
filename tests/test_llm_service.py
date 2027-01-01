@@ -849,3 +849,73 @@ async def test_image_turn_stores_past_tense_marker_emoji_note_and_last_reaction(
 
     # 新規メンションでは直前リアクションは引き継がない
     assert "直前の相手メッセージにあなたが付けたリアクション" not in chat.await_args_list[2].kwargs["convo_context"]
+
+
+async def test_thread_scoped_sessions_isolate_history_and_turn_limits(store):
+    chat = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "うんうん", "reason": "ok"}
+    )
+
+    with mock.patch.object(llm.openrouter, "chat_with_history", chat):
+        # スレッドAで MAX_TURNS (8) 往復消費
+        for i in range(llm.MAX_TURNS):
+            await llm.run_llm(
+                "user-1",
+                "みー",
+                f"スレッドAの話題{i}",
+                is_reply=(i > 0),
+                store=store,
+                audience=Audience("public"),
+                thread_id="thread-A",
+            )
+
+        # スレッドBでは1ターン目として独立開始し、スレッドAの履歴も混ざらない
+        res_b = await llm.run_llm(
+            "user-1",
+            "みー",
+            "スレッドBの新しい話",
+            is_reply=True,
+            store=store,
+            audience=Audience("public"),
+            thread_id="thread-B",
+        )
+        # スレッドAの9ターン目は上限でフェードアウト
+        res_a9 = await llm.run_llm(
+            "user-1",
+            "みー",
+            "まだ続けるよ",
+            is_reply=True,
+            store=store,
+            audience=Audience("public"),
+            thread_id="thread-A",
+        )
+
+    assert res_b["action"] == "reply"
+    assert res_a9["reason"] == "safety_turn_limit_reached"
+    b_call = chat.await_args_list[-1]
+    assert len(b_call.args[0]) == 1
+    assert "スレッドA" not in b_call.args[0][0]["content"]
+    assert "1 ターン目" in b_call.kwargs["convo_context"]
+    assert "言葉で返信" in b_call.kwargs["convo_context"]
+
+
+async def test_thread_lru_evicts_oldest_session_and_flushes_profile(store, monkeypatch):
+    monkeypatch.setattr(llm, "MAX_THREADS_PER_USER", 2)
+    monkeypatch.setattr(llm, "PROFILE_UPDATE_DELAY", 60.0)
+    chat = mock.AsyncMock(
+        return_value={"action": "reply", "reaction": "❤️", "reply": "へー", "reason": "ok"}
+    )
+    update = mock.AsyncMock()
+
+    with mock.patch.object(llm.openrouter, "chat_with_history", chat), \
+         mock.patch.object(llm, "_update_user_profile_in_background", update):
+        await llm.run_llm("user-1", "みー", "話題1", is_reply=False, store=store, audience=Audience("public"), thread_id="t1")
+        await llm.run_llm("user-1", "みー", "話題2", is_reply=False, store=store, audience=Audience("public"), thread_id="t2")
+        await llm.run_llm("user-1", "みー", "話題3", is_reply=False, store=store, audience=Audience("public"), thread_id="t3")
+        await asyncio.sleep(0.02)
+
+    assert not llm.has_session_history("user-1", "t1")
+    assert llm.has_session_history("user-1", "t2")
+    assert llm.has_session_history("user-1", "t3")
+    update.assert_awaited_once()
+    assert "話題1" in update.await_args.args[2][0]["content"]

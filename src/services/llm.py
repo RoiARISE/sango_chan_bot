@@ -1,4 +1,5 @@
 import asyncio
+from collections import OrderedDict
 import logging
 from typing import Awaitable, Callable
 
@@ -9,30 +10,35 @@ from ..utils import Audience
 
 logger = logging.getLogger(__name__)
 
-# 記憶を保存する辞書（botが起動している間だけ保持されます）
+# 記憶を保存する辞書（botが起動している間だけ保持されます。キーは session_key）
 user_memories: dict = {}
 # 各発言をどの聴衆のノートで交わしたか（user_memories と同じ長さ・同じ順序）
 user_memory_audiences: dict[str, list[Audience]] = {}
-# ユーザーごとの連続会話で何往復完了したかを記録する辞書
+# セッションごとの連続会話で何往復完了したかを記録する辞書
 user_turns: dict[str, int] = {}
-# ユーザーごとの直前ターンでさんごが付けたリアクション（ラベル, 聴衆）
+# セッションごとの直前ターンでさんごが付けたリアクション（ラベル, 聴衆）
 user_last_reactions: dict[str, tuple[str, Audience]] = {}
-# user_memories[user_id] のうちプロフィール/親密度分析へ回し終えた先頭件数
+# user_memories[session_key] のうちプロフィール/親密度分析へ回し終えた先頭件数
 user_analyzed_upto: dict[str, int] = {}
-# ユーザーごとのデバウンス待機タイマー
+# セッションごとのデバウンス待機タイマー
 user_profile_timers: dict[str, asyncio.Task] = {}
-# デバウンス待機中の更新対象 (user_name, store)
-_pending_profile_targets: dict[str, tuple[str, UserStore]] = {}
+# デバウンス待機中の更新対象 session_key -> (user_id, user_name, store)
+_pending_profile_targets: dict[str, tuple[str, str, UserStore]] = {}
 # 実行中のバックグラウンドプロフィール更新タスク
 _active_profile_update_tasks: set[asyncio.Task] = set()
-# ユーザーごとのバックグラウンドプロフィール更新直列化ロック
+# ユーザーごとのバックグラウンドプロフィール更新直列化ロック（SQLite競合防止のため常に user_id キー）
 user_profile_update_locks: dict[str, asyncio.Lock] = {}
-# ユーザーごとの排他ロック
+# セッションごとの排他ロック
 user_locks: dict[str, asyncio.Lock] = {}
+# スレッド単位セッションの LRU 管理: session_key -> (user_id, user_name, store)
+_session_order: OrderedDict[str, tuple[str, str, UserStore | None]] = OrderedDict()
 # 過去何往復分の会話を覚えているか（いまのところ10件＝5往復に制限）
 MAX_HISTORY = 10
 # 連続会話の安全上限（往復数）。これを超えると強制的にリアクションで終了する
 MAX_TURNS = 8
+# 1ユーザーあたり／全体でメモリに保持する最大スレッド数（LRU破棄）
+MAX_THREADS_PER_USER = 8
+MAX_TOTAL_THREADS = 200
 # reply 終了後に次の返信が無ければ会話一区切りとみなすデバウンス待機秒数
 PROFILE_UPDATE_DELAY = 60.0
 
@@ -40,14 +46,25 @@ PROFILE_UPDATE_DELAY = 60.0
 _UNKNOWN_AUDIENCE = Audience("unknown")
 
 
-def _align_audiences(user_id: str) -> list[Audience]:
+def make_session_key(user_id: str, thread_id: str | None = None) -> str:
+    """ユーザーIDとスレッドIDから会話セッションキーを生成する。thread_id 未指定時は後方互換で user_id。"""
+    cleaned = (thread_id or "").strip()
+    return f"{user_id}:{cleaned}" if cleaned else user_id
+
+
+def has_session_history(user_id: str, thread_id: str | None = None) -> bool:
+    """指定ユーザー・スレッドに有効なインメモリ会話履歴が残っているかを返す。"""
+    return bool(user_memories.get(make_session_key(user_id, thread_id)))
+
+
+def _align_audiences(session_key: str) -> list[Audience]:
     """履歴の長さに聴衆リストを合わせる。
 
     直接履歴が差し替えられた場合は、情報の無いターンを unknown で埋める。
     unknown はどの聴衆も包含しないので、LLM には渡らない。
     """
-    history = user_memories.setdefault(user_id, [])
-    audiences = user_memory_audiences.setdefault(user_id, [])
+    history = user_memories.setdefault(session_key, [])
+    audiences = user_memory_audiences.setdefault(session_key, [])
     if len(audiences) < len(history):
         audiences.extend([_UNKNOWN_AUDIENCE] * (len(history) - len(audiences)))
     elif len(audiences) > len(history):
@@ -55,59 +72,108 @@ def _align_audiences(user_id: str) -> list[Audience]:
     return audiences
 
 
-def _append_turn(user_id: str, message: dict, audience: Audience) -> None:
-    audiences = _align_audiences(user_id)
-    user_memories[user_id].append(message)
+def _append_turn(session_key: str, message: dict, audience: Audience) -> None:
+    audiences = _align_audiences(session_key)
+    user_memories[session_key].append(message)
     audiences.append(audience)
 
 
-def _drop_last_turn(user_id: str) -> None:
-    audiences = _align_audiences(user_id)
-    if user_memories.get(user_id):
-        user_memories[user_id].pop()
+def _drop_last_turn(session_key: str) -> None:
+    audiences = _align_audiences(session_key)
+    if user_memories.get(session_key):
+        user_memories[session_key].pop()
     if audiences:
         audiences.pop()
-    if user_id in user_analyzed_upto:
-        user_analyzed_upto[user_id] = min(
-            user_analyzed_upto[user_id], len(user_memories.get(user_id, []))
+    if session_key in user_analyzed_upto:
+        user_analyzed_upto[session_key] = min(
+            user_analyzed_upto[session_key], len(user_memories.get(session_key, []))
         )
 
 
-def _reset_history(user_id: str) -> None:
-    user_memories[user_id] = []
-    user_memory_audiences[user_id] = []
-    user_turns[user_id] = 0
-    user_analyzed_upto[user_id] = 0
-    user_last_reactions.pop(user_id, None)
+def _reset_history(session_key: str) -> None:
+    user_memories[session_key] = []
+    user_memory_audiences[session_key] = []
+    user_turns[session_key] = 0
+    user_analyzed_upto[session_key] = 0
+    user_last_reactions.pop(session_key, None)
+
+
+def _drop_session_state(session_key: str) -> None:
+    """LRU 破棄されたセッションのインメモリ状態を完全に解放する。"""
+    _cancel_profile_timer(session_key)
+    _session_order.pop(session_key, None)
+    user_memories.pop(session_key, None)
+    user_memory_audiences.pop(session_key, None)
+    user_turns.pop(session_key, None)
+    user_last_reactions.pop(session_key, None)
+    user_analyzed_upto.pop(session_key, None)
+    lock = user_locks.get(session_key)
+    if lock is not None and not lock.locked():
+        user_locks.pop(session_key, None)
+
+
+def _touch_and_evict_sessions(
+    session_key: str,
+    user_id: str,
+    user_name: str,
+    store: UserStore | None,
+) -> None:
+    """セッションを LRU 最新位置へ移動し、上限を超えた古いセッションを整理する。"""
+    _session_order[session_key] = (user_id, user_name, store)
+    _session_order.move_to_end(session_key)
+
+    # 同一ユーザー内のスレッド上限超過を古い順に破棄
+    user_keys = [k for k, (uid, _, _) in _session_order.items() if uid == user_id]
+    while len(user_keys) > MAX_THREADS_PER_USER:
+        victim = user_keys.pop(0)
+        if victim == session_key:
+            continue
+        ev_uid, ev_uname, ev_store = _session_order[victim]
+        _cancel_profile_timer(victim)
+        _schedule_profile_update(victim, ev_uname, ev_store, target_user_id=ev_uid, delay=0.0)
+        _drop_session_state(victim)
+
+    # 全体スレッド上限超過を古い順に破棄
+    while len(_session_order) > MAX_TOTAL_THREADS:
+        victim = next(iter(_session_order))
+        if victim == session_key:
+            break
+        ev_uid, ev_uname, ev_store = _session_order[victim]
+        _cancel_profile_timer(victim)
+        _schedule_profile_update(victim, ev_uname, ev_store, target_user_id=ev_uid, delay=0.0)
+        _drop_session_state(victim)
 
 
 def record_last_reaction(
     user_id: str,
     reaction_label: str,
     audience: Audience | None = None,
+    *,
+    thread_id: str | None = None,
 ) -> None:
     """継続スレッドの次ターンで参照できるよう、直前の自分のリアクションを記録する。"""
+    session_key = make_session_key(user_id, thread_id)
     cleaned = (reaction_label or "").strip()
     if not cleaned:
-        user_last_reactions.pop(user_id, None)
+        user_last_reactions.pop(session_key, None)
         return
     aud = audience if audience is not None else _UNKNOWN_AUDIENCE
-    user_last_reactions[user_id] = (cleaned, aud)
+    user_last_reactions[session_key] = (cleaned, aud)
 
 
-def _truncate_history(user_id: str) -> None:
-    audiences = _align_audiences(user_id)
-    overflow = len(user_memories[user_id]) - MAX_HISTORY
+def _truncate_history(session_key: str) -> None:
+    audiences = _align_audiences(session_key)
+    overflow = len(user_memories[session_key]) - MAX_HISTORY
     if overflow > 0:
-        user_memories[user_id] = user_memories[user_id][-MAX_HISTORY:]
-        user_memory_audiences[user_id] = audiences[-MAX_HISTORY:]
-        user_analyzed_upto[user_id] = max(0, user_analyzed_upto.get(user_id, 0) - overflow)
+        user_memories[session_key] = user_memories[session_key][-MAX_HISTORY:]
+        user_memory_audiences[session_key] = audiences[-MAX_HISTORY:]
+        user_analyzed_upto[session_key] = max(0, user_analyzed_upto.get(session_key, 0) - overflow)
 
 
-def _visible_history(user_id: str, audience: Audience) -> list[dict]:
+def _visible_history(session_key: str, audience: Audience) -> list[dict]:
     """今の聴衆にも見えていた発言だけを返す。"""
-    history = user_memories.get(user_id, [])
-    audiences = _align_audiences(user_id)
+    history = user_memories.get(session_key, [])
+    audiences = _align_audiences(session_key)
     return [
         message
         for message, recorded in zip(history, audiences)
@@ -115,14 +181,14 @@ def _visible_history(user_id: str, audience: Audience) -> list[dict]:
     ]
 
 
-def _session_is_public_only(user_id: str) -> bool:
+def _session_is_public_only(session_key: str) -> bool:
     """このセッションの全発言が誰でも閲覧できるノートで交わされたか。
 
     home は配信範囲の違いで閲覧できる人は public と同じなので含める。
     プロフィール要約は発言内容をそのまま含むため、非公開の会話が
     1 つでも混ざっていれば更新しない。
     """
-    return all(audience.is_public for audience in _align_audiences(user_id))
+    return all(audience.is_public for audience in _align_audiences(session_key))
 
 
 async def _update_user_profile_in_background(
@@ -174,40 +240,42 @@ async def _update_user_profile_in_background(
         logger.error("[%s] プロファイル/親密度更新中にエラーが発生しました", user_name, exc_info=True)
 
 
-def _cancel_profile_timer(user_id: str) -> None:
-    _pending_profile_targets.pop(user_id, None)
-    task = user_profile_timers.pop(user_id, None)
+def _cancel_profile_timer(session_key: str) -> None:
+    _pending_profile_targets.pop(session_key, None)
+    task = user_profile_timers.pop(session_key, None)
     if task is not None and not task.done():
         task.cancel()
 
 
 def _schedule_profile_update(
-    user_id: str,
+    session_key: str,
     user_name: str,
     store: UserStore | None,
     current_profile: str | None = None,
     current_intimacy: int | None = None,
     *,
+    target_user_id: str | None = None,
     delay: float = 5.0,
 ) -> asyncio.Task | None:
     """公開会話のみの未分析セッションがあればバックグラウンドでプロフィール/親密度更新を予約する。"""
-    history = user_memories.get(user_id)
+    history = user_memories.get(session_key)
     if store is None or not history:
         return None
-    upto = min(user_analyzed_upto.get(user_id, 0), len(history))
+    upto = min(user_analyzed_upto.get(session_key, 0), len(history))
     if upto >= len(history):
         return None
-    if not _session_is_public_only(user_id):
+    if not _session_is_public_only(session_key):
         logger.info("[%s] 非公開の会話を含むためプロフィール/親密度の更新をスキップします", user_name)
         return None
 
+    uid = target_user_id if target_user_id is not None else session_key
     unanalyzed = list(history[upto:])
-    user_analyzed_upto[user_id] = len(history)
-    profile = store.get_profile(user_id) if current_profile is None else current_profile
-    intimacy = store.get_intimacy(user_id) if current_intimacy is None else current_intimacy
+    user_analyzed_upto[session_key] = len(history)
+    profile = store.get_profile(uid) if current_profile is None else current_profile
+    intimacy = store.get_intimacy(uid) if current_intimacy is None else current_intimacy
     task = asyncio.create_task(
         _update_user_profile_in_background(
-            user_id,
+            uid,
             user_name,
             unanalyzed,
             profile,
@@ -223,52 +291,58 @@ def _schedule_profile_update(
 
 
 async def _debounced_profile_update_worker(
-    user_id: str, user_name: str, store: UserStore
+    session_key: str, user_id: str, user_name: str, store: UserStore
 ) -> None:
     try:
         if PROFILE_UPDATE_DELAY > 0:
             await asyncio.sleep(PROFILE_UPDATE_DELAY)
-        lock = user_locks.setdefault(user_id, asyncio.Lock())
+        lock = user_locks.setdefault(session_key, asyncio.Lock())
         async with lock:
-            _pending_profile_targets.pop(user_id, None)
-            _schedule_profile_update(user_id, user_name, store, delay=0.0)
+            _pending_profile_targets.pop(session_key, None)
+            _schedule_profile_update(
+                session_key, user_name, store, target_user_id=user_id, delay=0.0
+            )
     except asyncio.CancelledError:
         pass
     finally:
         current = asyncio.current_task()
-        if user_profile_timers.get(user_id) is current:
-            user_profile_timers.pop(user_id, None)
-            _pending_profile_targets.pop(user_id, None)
+        if user_profile_timers.get(session_key) is current:
+            user_profile_timers.pop(session_key, None)
+            _pending_profile_targets.pop(session_key, None)
 
 
 def _schedule_debounced_profile_update(
-    user_id: str, user_name: str, store: UserStore | None
+    session_key: str, user_id: str, user_name: str, store: UserStore | None
 ) -> None:
     """reply 終了後、次の返信が無ければ一区切りとみなしてプロフィール更新を実行するタイマーを予約する。"""
-    _cancel_profile_timer(user_id)
-    history = user_memories.get(user_id)
+    _cancel_profile_timer(session_key)
+    history = user_memories.get(session_key)
     if store is None or not history:
         return
-    upto = min(user_analyzed_upto.get(user_id, 0), len(history))
+    upto = min(user_analyzed_upto.get(session_key, 0), len(history))
     if upto >= len(history):
         return
-    _pending_profile_targets[user_id] = (user_name, store)
-    user_profile_timers[user_id] = asyncio.create_task(
-        _debounced_profile_update_worker(user_id, user_name, store)
+    _pending_profile_targets[session_key] = (user_id, user_name, store)
+    user_profile_timers[session_key] = asyncio.create_task(
+        _debounced_profile_update_worker(session_key, user_id, user_name, store)
     )
 
 
 async def flush_pending_profile_updates(timeout: float = 5.0) -> None:
     """デバウンス待機中および実行中のプロフィール更新を即時フラッシュし、完了を待つ。"""
     pending = list(_pending_profile_targets.items())
-    for user_id, (user_name, store) in pending:
-        _cancel_profile_timer(user_id)
-        lock = user_locks.setdefault(user_id, asyncio.Lock())
+    for session_key, (user_id, user_name, store) in pending:
+        _cancel_profile_timer(session_key)
+        lock = user_locks.setdefault(session_key, asyncio.Lock())
         if not lock.locked():
             async with lock:
-                _schedule_profile_update(user_id, user_name, store, delay=0.0)
+                _schedule_profile_update(
+                    session_key, user_name, store, target_user_id=user_id, delay=0.0
+                )
         else:
-            _schedule_profile_update(user_id, user_name, store, delay=0.0)
+            _schedule_profile_update(
+                session_key, user_name, store, target_user_id=user_id, delay=0.0
+            )
 
     tasks = [t for t in _active_profile_update_tasks if not t.done()]
     if tasks:
@@ -295,6 +369,7 @@ def clear_runtime_state() -> None:
     _active_profile_update_tasks.clear()
     user_profile_update_locks.clear()
     user_locks.clear()
+    _session_order.clear()
 
 
 async def run_llm(
@@ -317,13 +392,15 @@ async def run_llm(
     web_search_executor: Callable[[str, str | None, str], Awaitable[tuple[str, bool]]] | None = None,
     web_search_hint: str = "",
     max_search_steps: int | None = None,
+    thread_id: str | None = None,
 ) -> dict:
     """
     botから呼び出されるLLM実行関数。
-    ユーザーIDと名前を受け取り、会話履歴を管理し、行動アクションを含む辞書を返す。
+    ユーザーIDと名前を受け取り、スレッド単位で会話履歴を管理し、行動アクションを含む辞書を返す。
 
-    ``is_reply`` が True のときだけ過去の会話履歴を引き継ぐ（スレッド継続）。
-    False のときは新規の会話として履歴をリセットする。
+    ``is_reply`` が True のときだけ同一スレッドの過去の会話履歴を引き継ぐ（スレッド継続）。
+    False のときは新規の会話として対象セッションの履歴をリセットする。
+    ``thread_id`` が指定されたときは ``(user_id, thread_id)`` 単位で独立した記憶・ターン数を管理する。
 
     ``audience`` は今回のノートの聴衆。履歴のうち、これより狭い聴衆に
     しか見えていなかった発言は LLM に渡さない。省略された場合は
@@ -332,16 +409,19 @@ async def run_llm(
     global user_memories, user_locks
 
     current_audience = audience if audience is not None else _UNKNOWN_AUDIENCE
+    session_key = make_session_key(user_id, thread_id)
 
-    lock = user_locks.setdefault(user_id, asyncio.Lock())
+    lock = user_locks.setdefault(session_key, asyncio.Lock())
 
     async with lock:
+        _touch_and_evict_sessions(session_key, user_id, user_name, store)
+
         # 新規メンション（リプライではない）なら、未分析の前回会話を回収したうえで記憶を消去
         if not is_reply:
-            _cancel_profile_timer(user_id)
-            _schedule_profile_update(user_id, user_name, store)
-            _reset_history(user_id)
-            logger.debug("[%s] 新規メンションのため記憶をリセットしました", user_name)
+            _cancel_profile_timer(session_key)
+            _schedule_profile_update(session_key, user_name, store, target_user_id=user_id)
+            _reset_history(session_key)
+            logger.debug("[%s] 新規メンションのため記憶をリセットしました (session=%s)", user_name, session_key)
 
         # LLMに「誰からのメッセージか」を意識させるために名前を差し込む
         display_text = text.strip() if text and text.strip() else ""
@@ -366,17 +446,17 @@ async def run_llm(
             stored_prompt += f"\n{emoji_history_note}"
 
         # 今回の聴衆にも見えていた履歴だけを使う
-        visible_history = _visible_history(user_id, current_audience)
+        visible_history = _visible_history(session_key, current_audience)
 
         # ターン数（往復回数）の計算（MAX_HISTORY で履歴を切り捨てても正しく進めるため専用カウンタを使う）
-        current_turn = user_turns.get(user_id, 0) + 1
+        current_turn = user_turns.get(session_key, 0) + 1
 
         # コスト爆発防止の安全弁（保険: MAX_TURNS往復を超えたら強制リアクション終了）
         if current_turn > MAX_TURNS:
             logger.info("[%s] 会話ターン数が安全上限(%d)に達したため、リアクションで会話を終了します", user_name, current_turn)
-            _cancel_profile_timer(user_id)
-            _schedule_profile_update(user_id, user_name, store)
-            _reset_history(user_id)
+            _cancel_profile_timer(session_key)
+            _schedule_profile_update(session_key, user_name, store, target_user_id=user_id)
+            _reset_history(session_key)
             return {
                 "action": "react",
                 "reaction": "💤",
@@ -386,7 +466,7 @@ async def run_llm(
 
         # 履歴にはテキスト情報のみを保存（トークン肥大化と分析エラーを防ぐ）
         _append_turn(
-            user_id,
+            session_key,
             {"role": "user", "content": stored_prompt},
             current_audience,
         )
@@ -407,8 +487,13 @@ async def run_llm(
                 "あなたはまだ一度も返事をしていません。挨拶や短い言葉であっても、"
                 "まずはリアクションだけで終わらせず言葉で返信（reply）してください。"
             )
+        elif not visible_history and current_turn == 1:
+            convo_context += (
+                " これはこのスレッドでの最初のやり取り（1ターン目）であり、"
+                "挨拶や短い返答であっても、まずはリアクションだけで終わらせず言葉で返信（reply）してください。"
+            )
         else:
-            last_reaction_entry = user_last_reactions.get(user_id)
+            last_reaction_entry = user_last_reactions.get(session_key)
             if last_reaction_entry is not None:
                 last_label, last_aud = last_reaction_entry
                 if last_label and last_aud.covers(current_audience):
@@ -545,26 +630,33 @@ async def run_llm(
 
             if action == "reply":
                 _append_turn(
-                    user_id,
+                    session_key,
                     {"role": "assistant", "content": reply_text},
                     current_audience,
                 )
-                user_turns[user_id] = current_turn
+                user_turns[session_key] = current_turn
                 # 記憶が上限を超えたら、古いものから忘れる
-                _truncate_history(user_id)
-                _schedule_debounced_profile_update(user_id, user_name, store)
+                _truncate_history(session_key)
+                _schedule_debounced_profile_update(session_key, user_id, user_name, store)
             elif action in ("react", "none"):
                 # 会話がフェードアウト（終了）したため、タイマーを止めて未分析分を即座に更新
-                _cancel_profile_timer(user_id)
-                _schedule_profile_update(user_id, user_name, store, user_profile, intimacy)
+                _cancel_profile_timer(session_key)
+                _schedule_profile_update(
+                    session_key,
+                    user_name,
+                    store,
+                    user_profile,
+                    intimacy,
+                    target_user_id=user_id,
+                )
                 # 会話終了につきメモリをクリア
-                _reset_history(user_id)
+                _reset_history(session_key)
 
             return result
         except Exception:
             logger.error("[%s] LLM処理中に予期しないエラーが発生しました", user_name, exc_info=True)
-            if user_memories.get(user_id):
-                _drop_last_turn(user_id)
+            if user_memories.get(session_key):
+                _drop_last_turn(session_key)
             return {
                 "action": "reply",
                 "reaction": "⚠️",

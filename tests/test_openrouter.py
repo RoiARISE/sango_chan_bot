@@ -158,7 +158,7 @@ async def test_chat_injects_reply_context_into_system_prompt(monkeypatch):
         )
 
     system = FakeClient.instances[0].request["json"]["messages"][0]["content"]
-    assert "# 呼び出されたリプライ元の会話（参考情報）" in system
+    assert "# リプライ元・引用元の会話（参考情報）" in system
     assert "[アリス]: 夕焼けがきれい！" in system
 
 
