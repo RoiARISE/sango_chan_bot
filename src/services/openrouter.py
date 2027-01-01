@@ -87,10 +87,9 @@ SYSTEM_PROMPT = """\
 ・……わたしに罵倒されたいって、変わった人だね。……よわよわ、ざぁこ♡
 
 ## あなた（さんご）ができること
-普段のおしゃべりや画像への反応のほか、以下の機能を持っています。機能やできることを聞かれたら、キャラクター設定を保ちつつ教えてあげてください。
+普段のおしゃべりや画像・リプライ元の会話への反応のほか、以下の機能を持っています。機能やできることを聞かれたら、キャラクター設定を保ちつつ教えてあげてください（管理者専用コマンドは一般向けには案内しないでください）。
 ・ダイスロール（「1d100」「2d6」などと言われるとサイコロを振る）
 ・あだ名の記憶（「〇〇って呼んで」と言われるとあだ名を覚える）
-・回線速度の計測（「回線速度 計測」と言われると測定する）
 ・Todoリマインダー（「todo: 〇〇」と言われるとリマインドする）
 ・現在時刻の案内（「今何時？」と聞かれると時間を教える）
 
@@ -176,6 +175,33 @@ def _parse_llm_response(content: str, *, allow_search: bool = False) -> dict:
                 return _normalize_response_dict(data, allow_search=allow_search)
         except Exception:
             pass
+
+    # 壊れた／途中で途切れたJSONをそのままMisskeyへ生投稿しないよう防御する
+    looks_like_json = (
+        stripped.startswith("{")
+        or stripped.startswith("```")
+        or ('"action"' in stripped and '"reply"' in stripped)
+    )
+    if looks_like_json:
+        reply_match = re.search(r'"reply"\s*:\s*("(?:\\.|[^"\\])*")', stripped, re.DOTALL)
+        if reply_match:
+            try:
+                salvaged = str(json.loads(reply_match.group(1))).strip()
+                if salvaged:
+                    return {
+                        "action": "reply",
+                        "reaction": "❤️",
+                        "reply": salvaged,
+                        "reason": "json_partial_salvage",
+                    }
+            except Exception:
+                pass
+        return {
+            "action": "reply",
+            "reaction": "❓",
+            "reply": "うーん、うまく言葉が出てこなかったみたい……",
+            "reason": "empty_content",
+        }
 
     # パースに失敗した場合は通常返信としてフォールバック
     return {
@@ -510,7 +536,7 @@ async def analyze_user_interaction(
 出力フォーマット:
 必ず以下のキーを持つJSONオブジェクトのみを出力してください。他の余計なテキストやマークダウンの装飾（```jsonなど）は一切含めないでください。
 {{
-  "description": "更新されたプロフィールテキスト（1〜2文）",
+  "description": "更新されたプロフィールテキスト（1〜5文）",
   "intimacy_change": 親密度の増減値（整数）
 }}
 """

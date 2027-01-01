@@ -114,7 +114,12 @@ class TimelineHandler:
         if self._my_id in note.get("mentions", []):
             return
 
-        if "さんごちゃん" in text:
+        if (
+            "さんごちゃん" in text
+            and not note.get("cw")
+            and not note.get("replyId")
+            and not _has_sensitive_file(note)
+        ):
             if random.randint(1, 3) == 1:
                 parts = text.split("さんごちゃん", 1)
                 before = parts[0].strip()

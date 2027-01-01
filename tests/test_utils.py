@@ -80,11 +80,19 @@ def test_extract_nickname(text, expected):
     [
         "こんにちは",
         "@bot って呼んで",
+        "@bot 妹をみーって呼んでるの？",
+        "@bot 友達にみーって呼んでって言われた",
+        "@bot 〇〇って呼んでたよ",
         "",
     ],
 )
 def test_extract_nickname_returns_none_when_missing(text):
     assert utils.extract_nickname(text) is None
+
+
+def test_strip_mentions_and_llm_tag_handles_hyphens_and_dots():
+    assert utils.strip_mentions_and_llm_tag("@sango-bot.1@3.5mbps.net +LLM こんにちは") == "こんにちは"
+    assert utils.strip_mentions_and_llm_tag("@user-name.2 やあ") == "やあ"
 
 
 def test_validate_nickname_rejects_empty_and_whitespace():

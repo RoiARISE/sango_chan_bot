@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta
 import logging
 import random
 import re
@@ -7,7 +8,7 @@ from typing import Awaitable, Callable, cast
 
 from misskey import Misskey
 
-from .. import config, intents, responses, utils
+from .. import clock, config, intents, responses, utils
 from ..services import emoji_catalog as emoji_catalog_mod
 from ..services import image_utils, llm, openrouter, speedtest, web_search
 from ..services.note_poster import NotePoster
@@ -96,6 +97,40 @@ _WEB_SEARCH_COOLDOWN_REPLY = "さっき調べたばかりだから、もう少�
 _WEB_SEARCH_DAILY_LIMIT_REPLY = "今日はたくさん調べ物したから、また明日にしてほしいな……"
 _WEB_SEARCH_ERROR_REPLY = "ごめんね、今うまく調べられなかったみたい……少し経ってから試してみて？"
 
+# コマンド誤爆を防ぐためのアンカー付き正規表現（メンション除去後の本文に対して判定）
+_FOLLOW_COMMAND_RE = re.compile(r"^フォローして(?:ください|ほしい|欲しい|ね|よ)?[\s？?！!。、…]*$")
+_UNFOLLOW_COMMAND_RE = re.compile(r"^フォロー解除して(?:ください|ほしい|欲しい|ね|よ)?[\s？?！!。、…]*$")
+_CLEANUP_COMMAND_RE = re.compile(r"^クリーンアップ[\s？?！!。、…]*$")
+_EMOJI_CATS_COMMAND_RE = re.compile(r"^絵文字カテゴリ一覧[\s？?！!。、…]*$")
+_EMOJI_SYNC_COMMAND_RE = re.compile(r"^絵文字同期[\s？?！!。、…]*$")
+_EMOJI_SCAN_COMMAND_RE = re.compile(r"^絵文字スキャン(?:\s+.*)?$")
+_NICKNAME_SET_RE = re.compile(
+    r"(?:と呼んで|って呼んで)(?=(?:ください|ほしい|欲しい|ね|よ|！|!|。|、|\s|$))"
+)
+_NICKNAME_CLEAR_RE = re.compile(
+    r"^(?:呼び名を忘れて|あだ名を消して)(?:ください|ほしい|欲しい|ね|よ)?[\s？?！!。、…]*$"
+)
+_TODO_COMMAND_RE = re.compile(r"^todo(?:\s*[:：]|\s|$)", re.IGNORECASE)
+_TODO_DONE_KEYWORDS = ("やった", "終わった", "おわった", "完了", "できた")
+_TODO_QUIET_START_HOUR = 3
+_TODO_QUIET_END_HOUR = 8
+_URL_RE = re.compile(r"https?://\S+")
+_DICE_RE = re.compile(r"(?<![A-Za-z0-9_])(\d+)d(\d+)(?![A-Za-z0-9_])")
+
+
+def _compute_todo_delay(now: datetime | None = None, raw_delay: int | None = None) -> int:
+    """Todo リマインダーの待機秒数を計算し、3:00〜7:59 の深夜帯は 8:00 以降へ繰り延べる。"""
+    delay = random.randint(600, 43200) if raw_delay is None else raw_delay
+    current = clock.now() if now is None else now
+    target = current + timedelta(seconds=delay)
+    if _TODO_QUIET_START_HOUR <= target.hour < _TODO_QUIET_END_HOUR:
+        jitter = random.randint(0, 900)
+        shifted = target.replace(
+            hour=_TODO_QUIET_END_HOUR, minute=0, second=0, microsecond=0
+        ) + timedelta(seconds=jitter)
+        return max(60, int((shifted - current).total_seconds()))
+    return delay
+
 
 def _sanitize_mentions(text: str) -> str:
     """返信や参考テキストに含まれる @ を無害化し、意図しないメンション通知を防ぐ。"""
@@ -163,23 +198,24 @@ class MentionHandler:
     async def handle(self, note: dict) -> None:
         """メンションを受け取ったときの処理"""
         text = note.get("text") or ""
+        cleaned_text = utils.strip_mentions_and_llm_tag(text)
 
-        if "フォローして" in text:
+        if _FOLLOW_COMMAND_RE.fullmatch(cleaned_text):
             await self._handle_follow_request(note)
             return
-        elif "フォロー解除して" in text:
+        elif _UNFOLLOW_COMMAND_RE.fullmatch(cleaned_text):
             await self._handle_unfollow_request(note)
             return
-        elif "クリーンアップ" in text:
+        elif _CLEANUP_COMMAND_RE.fullmatch(cleaned_text):
             await self._handle_cleanup_command(note)
             return
-        elif "絵文字カテゴリ一覧" in text:
+        elif _EMOJI_CATS_COMMAND_RE.fullmatch(cleaned_text):
             await self._handle_emoji_categories_command(note)
             return
-        elif "絵文字同期" in text:
+        elif _EMOJI_SYNC_COMMAND_RE.fullmatch(cleaned_text):
             await self._handle_emoji_sync_command(note)
             return
-        elif "絵文字スキャン" in text:
+        elif _EMOJI_SCAN_COMMAND_RE.fullmatch(cleaned_text):
             await self._handle_emoji_scan_command(note)
             return
 
@@ -203,9 +239,13 @@ class MentionHandler:
         if user.get("name"):
             self._store.update_display_name(user_id, str(user["name"]))
 
-        # Todoリマインダー完了チェック（「やった」返信で停止）
+        # Todoリマインダー完了チェック（「やった」「終わった」「完了」等の返信で停止）
         reply_id = note.get("replyId")
-        if "やった" in text and reply_id and reply_id in self._todo_stop_events:
+        if (
+            reply_id
+            and reply_id in self._todo_stop_events
+            and any(kw in cleaned_text for kw in _TODO_DONE_KEYWORDS)
+        ):
             stop_event = self._todo_stop_events[reply_id]
             # リマインダーを止められるのは、Todoを作成した本人だけ
             if getattr(stop_event, "owner_id", None) == user_id:
@@ -214,23 +254,23 @@ class MentionHandler:
             return
 
         direct_images, direct_sensitive = self._extract_images_from_note(note)
-        cleaned_text = re.sub(r'\+LLM|@\w+(?:@[\w.]+)?', '', text).strip()
+        dice_text = _URL_RE.sub("", cleaned_text).lower()
         intent = intents.find_intent(text)
 
-        if "って呼んで" in text or "と呼んで" in text:
+        if _NICKNAME_SET_RE.search(cleaned_text):
             await self._handle_nickname_set(note)
-        elif "呼び名を忘れて" in text or "あだ名を消して" in text:
+        elif _NICKNAME_CLEAR_RE.fullmatch(cleaned_text):
             await self._handle_nickname_clear(note)
-        elif "回線速度" in text and "計測" in text:
+        elif "回線速度" in cleaned_text and "計測" in cleaned_text:
             await self._handle_speedtest(note)
-        elif "todo" in text:
+        elif _TODO_COMMAND_RE.match(cleaned_text):
             await self._handle_todo(note)
-        elif "何が好き？" in text and note.get("replyId") is not None:
+        elif "何が好き？" in cleaned_text and note.get("replyId") is not None:
             await asyncio.sleep(1)
             await self._send_reply(note, text="チョココーヒー よりもあ・な・た♪")
             await asyncio.sleep(10)
             await self._note_poster.standalone("さっきのなに……？")
-        elif re.search(r"(\d+)d(\d+)", text.lower()):
+        elif _DICE_RE.search(dice_text):
             await self._handle_dice(note)
         elif intent is not None:
             await self._handle_intent(note, intent, direct_images, direct_sensitive)
@@ -820,7 +860,7 @@ class MentionHandler:
 
         try:
             while not stop_event.is_set():
-                delay = random.randint(600, 43200)
+                delay = _compute_todo_delay()
                 logger.debug(
                     "Todoリマインダー 開始 (待機 %s秒 / 約%s分): %s",
                     delay, delay // 60, note_id
@@ -1465,7 +1505,7 @@ class MentionHandler:
             except Exception:
                 pass
 
-            cleaned_text = re.sub(r'\+LLM|@\w+(?:@[\w.]+)?', '', text).strip()
+            cleaned_text = utils.strip_mentions_and_llm_tag(text)
             user_name = self._store.get_display_name(user_id, user)
 
             if config.CUSTOM_EMOJI_ENABLE and config.LLM_ENABLE:
@@ -1664,7 +1704,8 @@ class MentionHandler:
 
     async def _handle_dice(self, note: dict) -> None:
         text = note.get("text", "")
-        match = re.search(r"(\d+)d(\d+)", text.lower())
+        cleaned = _URL_RE.sub("", utils.strip_mentions_and_llm_tag(text)).lower()
+        match = _DICE_RE.search(cleaned)
         if not match:
             return
         count_str, sides_str = match.groups()

@@ -80,9 +80,22 @@ def reply_audience(note: dict) -> tuple[str, list[str] | None]:
     return "specified", [author_id] if author_id else []
 
 
+_MENTION_AND_LLM_TAG_RE = re.compile(
+    r"\+LLM|@[A-Za-z0-9_.-]+(?:@[A-Za-z0-9.-]+)?"
+)
+
+
+def strip_mentions_and_llm_tag(text: str) -> str:
+    """本文から +LLM タグと @username / @username@host メンションを取り除く。"""
+    return _MENTION_AND_LLM_TAG_RE.sub("", text or "").strip()
+
+
 def extract_nickname(text):
     text = re.sub(r"@\S+", "", text)
-    match = re.search(r"(.+?)(?:と呼んで|って呼んで)", text)
+    match = re.search(
+        r"(.+?)(?:と呼んで|って呼んで)(?=(?:ください|ほしい|欲しい|ね|よ|！|!|。|、|\s|$))",
+        text,
+    )
     if match:
         nickname = match.group(1).strip("、。 \n")
         if not nickname:

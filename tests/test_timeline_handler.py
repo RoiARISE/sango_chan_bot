@@ -75,15 +75,24 @@ async def test_timeline_narrows_a_followers_reply_to_the_author(msk, tmp_path):
     assert reply["visible_user_ids"] == ["author"]
 
 
-async def test_timeline_reply_inherits_cw(msk, tmp_path):
+async def test_timeline_skips_cw_sensitive_and_reply_notes_for_call(msk, tmp_path):
     handler = make_handler(msk, tmp_path)
 
     with mock.patch.object(timeline.random, "randint", return_value=1):
         await handler.handle(fakes.note(
             nid="n1", user_id="author", text="ねえさんごちゃん", cw="ネタバレ注意"
         ))
+        await handler.handle(fakes.note(
+            nid="n2", user_id="author", text="ねえさんごちゃん", replyId="other-note"
+        ))
+        await handler.handle(fakes.note(
+            nid="n3",
+            user_id="author",
+            text="ねえさんごちゃん",
+            files=[{"type": "image/png", "url": "https://cdn.example/a.png", "isSensitive": True}],
+        ))
 
-    assert msk.created_notes()[-1]["cw"] == "ネタバレ注意"
+    assert not msk.created_notes()
 
 
 async def test_timeline_ignores_nobot_users(msk, tmp_path):
